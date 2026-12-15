@@ -116,3 +116,12 @@ The [October 25 profile](../bench/results/2026-10-25-prefill/README.md) measures
 with an 8K chunk and 256K context allocation. Its four prefill options remain off by default. `prefill-bench` records
 cold and warm full-prompt passes with state reset between rounds; `t16-prefill-audit` compares the new kernels
 against their unchanged references. Both require the `cuda` feature.
+
+## Optional T16 CPU decoding
+
+Set either switch to 1 before starting the server. Both default to off.
+
+- `DSX_T16_FIXED` selects fixed SIMD layouts for single-token 2-bit and 2.5-bit T16 weight decoding on x86-64. The 1.5-bit path and the mul1 codebook keep their existing dispatch.
+- `DSX_T16_ASSIST` lets the decode coordinator share immediate and deferred single-token T16 jobs with the worker pool. It uses the existing coordinator thread and leaves the configured pool size unchanged. It stays off when the coordinator CPU is in the worker list or `DSX_T16_PROF=1`.
+
+The server logs the selected switches when the CPU expert worker starts. Benchmark with the target CPU affinity and representative prompts before choosing a default.

@@ -234,6 +234,11 @@ impl CpuWorker {
                 let list: Option<Vec<usize>> = std::env::var("DSX_CPU_LIST").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
                 let n = std::env::var("DSX_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(topo.default_threads()).min(topo.max_threads());
                 let cpus: Vec<usize> = list.unwrap_or_else(|| topo.pool[..n].to_vec());
+                // Only the dedicated decode coordinator participates. Keep prefill and
+                // per-worker timing on the original pool and avoid sharing a worker CPU.
+                let assist = std::env::var("DSX_T16_ASSIST").as_deref() == Ok("1")
+                    && !cpus.contains(&topo.worker) && !crate::cpu::moe::t16prof::on();
+                eprintln!("cpu: T16 fixed={} coordinator_assist={assist}", crate::cpu::t16k::fixed_decode());
                 let mut cm = CpuMoe::new(Pool::new(&cpus, Duration::from_millis(50)));
                 let nl = m.cfg.n_layers;
                 let nv = visits.len();
@@ -412,7 +417,7 @@ impl CpuWorker {
                     };
                     cm.rot = m.cfg.expert_rot[l];
                     if !experts.is_empty() && !noop {
-                        cm.forward(&weights(&experts), d, &x, nt, &w, &mut y);
+                        cm.forward_with_caller(&weights(&experts), d, &x, nt, &w, &mut y, assist);
                     }
                     split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     xch.y_cpu(nt).copy_from_slice(&y);
@@ -422,7 +427,7 @@ impl CpuWorker {
                         // the deferred experts, while the main GPU runs the next layer; it adds them there
                         y.iter_mut().for_each(|v| *v = 0.0);
                         if !dexperts.is_empty() && !noop {
-                            cm.forward(&weights(&dexperts), d, &x, nt, &dw, &mut y);
+                            cm.forward_with_caller(&weights(&dexperts), d, &x, nt, &dw, &mut y, assist);
                         }
                         xch.y_cpu_deferred(vi, nt).copy_from_slice(&y);
                         xch.flag(CPUD).store(seq, Ordering::Release);

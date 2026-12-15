@@ -314,6 +314,49 @@ macro_rules! tile {
     }};
 }
 
+macro_rules! tile_four {
+    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+        // 16 columns of four bytes each. Reuse the previous column for the high view.
+        let rev = _mm256_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12,3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
+        let l0 = _mm256_shuffle_epi8(_mm256_loadu_si256($t.cast()),rev);
+        let l1 = _mm256_shuffle_epi8(_mm256_loadu_si256($t.add(32).cast()),rev);
+        let h0 = _mm256_alignr_epi8::<12>(l0,_mm256_permute2x128_si256::<0x21>(l1,l0));
+        let h1 = _mm256_alignr_epi8::<12>(l1,_mm256_permute2x128_si256::<0x21>(l0,l1));
+        $(
+            let xq = _mm256_set1_epi32(*$x.get_unchecked(8 * $kb + $q));
+            let w0 = _mm256_blend_epi16::<0b1010_1010>(sh!(l0, h0, $ka $($oa)?), sh!(l0, h0, $kb2 $($ob)?));
+            let w1 = _mm256_blend_epi16::<0b1010_1010>(sh!(l1, h1, $ka $($oa)?), sh!(l1, h1, $kb2 $($ob)?));
+            $a0 = dp($a0, _mm256_mullo_epi16(w0, $mul), xq);
+            $a1 = dp($a1, _mm256_mullo_epi16(w1, $mul), xq);
+        )*
+    }};
+}
+
+macro_rules! tile_five {
+    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+        // Four columns at a five-byte stride. Wrap the first high window within
+        // the tile and clamp the final loads so no read crosses byte 79.
+        let half = |start: i32| {
+            let second = (start + 10).min(64);
+            let b = (start + 10 - second) as i8;
+            let lo = _mm_setr_epi8(3,2,1,0,8,7,6,5,-1,-1,-1,-1,-1,-1,-1,-1);
+            let hi = _mm_setr_epi8(-1,-1,-1,-1,-1,-1,-1,-1,b+3,b+2,b+1,b,b+8,b+7,b+6,b+5);
+            _mm_or_si128(_mm_shuffle_epi8(load16w($t, start, 80), lo), _mm_shuffle_epi8(load16w($t, second, 80), hi))
+        };
+        let l0 = _mm256_set_m128i(half(21), half(1));
+        let l1 = _mm256_set_m128i(half(61), half(41));
+        let h0 = _mm256_set_m128i(half(17), half(-3));
+        let h1 = _mm256_set_m128i(half(57), half(37));
+        $(
+            let xq = _mm256_set1_epi32(*$x.get_unchecked(8 * $kb + $q));
+            let w0 = _mm256_blend_epi16::<0b1010_1010>(sh!(l0, h0, $ka $($oa)?), sh!(l0, h0, $kb2 $($ob)?));
+            let w1 = _mm256_blend_epi16::<0b1010_1010>(sh!(l1, h1, $ka $($oa)?), sh!(l1, h1, $kb2 $($ob)?));
+            $a0 = dp($a0, _mm256_mullo_epi16(w0, $mul), xq);
+            $a1 = dp($a1, _mm256_mullo_epi16(w1, $mul), xq);
+        )*
+    }};
+}
+
 macro_rules! tile_k15 {
     ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
         // K2=3: four adjacent columns occupy twelve bytes. All loads stay inside the 48-byte tile.
@@ -446,6 +489,11 @@ pub unsafe fn avx2_dp_pair(s: std::arch::x86_64::__m256i, pr: std::arch::x86_64:
     _mm256_add_epi32(s, _mm256_madd_epi16(sums, qp))
 }
 
+pub(crate) fn fixed_decode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_T16_FIXED").as_deref() == Ok("1"))
+}
+
 macro_rules! t16_kernels {
     ($m:ident, $feat:literal, $act:ident, $act1:ident, $compact_k15:literal,
      |$s:ident, $a:ident, $b:ident| $dp:expr,
@@ -530,9 +578,16 @@ macro_rules! t16_kernels {
             #[allow(clippy::too_many_arguments)]
             #[target_feature(enable = $feat)]
             pub unsafe fn gemv_k15(m: &[u8], k: usize, n: usize, a: &Act, nb0: usize, nb1: usize, out: &mut [f32], g0: usize, g1: usize) {
+                unsafe { gemv_fixed::<3>(m, k, n, a, nb0, nb1, out, g0, g1) }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn gemv_fixed<const K2: usize>(m: &[u8], k: usize, n: usize, a: &Act, nb0: usize, nb1: usize, out: &mut [f32], g0: usize, g1: usize) {
                 unsafe {
-                    assert!(m.len() >= t16::trellis_bytes(3, k, n) + 16 && nb1 <= n / 16 && a.$act.len() >= k / 2 && out.len() >= 16 * (nb1 - nb0));
-                    let (kt, tb) = (k / 16, 48);
+                    assert!(matches!(K2, 3..=5) && g0 <= g1 && g1 <= k / 256 && nb0 <= nb1);
+                    assert!(m.len() >= t16::trellis_bytes(K2, k, n) + 16 && nb1 <= n / 16 && a.$act.len() >= k / 2 && out.len() >= 16 * (nb1 - nb0));
+                    let (kt, tb) = (k / 16, 16 * K2);
                     let mul = _mm256_set1_epi16(t16::MUL as i16);
                     let x = &a.$act[..];
                     for nb in nb0..nb1 {
@@ -543,7 +598,11 @@ macro_rules! t16_kernels {
                             let (mut a0, mut a1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
                             for kb in 16 * gr..16 * gr + 16 {
                                 let t = col.add(kb * tb);
-                                tile_k15!(t, x, kb, a0, a1, mul; 0: (lo 23, lo 5), 1: (lo 20, lo 2), 2: (lo 17, left 1), 3: (lo 14, left 4), 4: (lo 11, left 7), 5: (lo 8, left 10), 6: (lo 5, left 13), 7: (lo 2, left 16));
+                                match K2 {
+                                    3 => { tile_k15!(t, x, kb, a0, a1, mul; 0: (lo 23, lo 5), 1: (lo 20, lo 2), 2: (lo 17, left 1), 3: (lo 14, left 4), 4: (lo 11, left 7), 5: (lo 8, left 10), 6: (lo 5, left 13), 7: (lo 2, left 16)); }
+                                    4 => { tile_four!(t, x, kb, a0, a1, mul; 0: (lo 30, lo 12), 1: (lo 26, lo 8), 2: (lo 22, lo 4), 3: (lo 18, zero), 4: (lo 14, left 4), 5: (lo 10, left 8), 6: (lo 6, left 12), 7: (lo 2, left 16)); }
+                                    _ => { tile_five!(t, x, kb, a0, a1, mul; 0: (hi 6, lo 19), 1: (hi 1, lo 14), 2: (lo 28, lo 9), 3: (lo 23, lo 4), 4: (lo 18, left 1), 5: (lo 13, left 6), 6: (lo 8, left 11), 7: (lo 3, left 16)); }
+                                }
                             }
                             let d = _mm256_set1_ps(a.d[gr]);
                             let c0 = _mm256_set1_ps(C_0 * a.s[gr] as f32);
@@ -565,6 +624,10 @@ macro_rules! t16_kernels {
                     static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     if k2 == 3 && ($compact_k15 || *COMPACT.get_or_init(|| std::env::var("DSX_T16_COMPACT_K15").as_deref() == Ok("1"))) {
                         gemv_k15(m, k, n, a, nb0, nb1, out, g0, g1);
+                    } else if k2 == 4 && fixed_decode() {
+                        gemv_fixed::<4>(m, k, n, a, nb0, nb1, out, g0, g1);
+                    } else if k2 == 5 && fixed_decode() {
+                        gemv_fixed::<5>(m, k, n, a, nb0, nb1, out, g0, g1);
                     } else {
                         gemv_generic(m, k2, k, n, a, nb0, nb1, out, g0, g1);
                     }
@@ -1324,6 +1387,32 @@ mod compact_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fixed_t16_matches_generic_for_unaligned_split_groups() {
+        if !Isa::Avx2.supported() { return; }
+        let (k, n) = (512, 128);
+        let mut seed = 0x82af_1df2_835f_3125;
+        for k2 in [4, 5] {
+            let bytes = t16::trellis_bytes(k2, k, n) + 16;
+            let storage: Vec<u8> = (0..=bytes).map(|_| next(&mut seed) as u8).collect();
+            let m = &storage[1..];
+            let mut a = Act { x4: vec![0; k/2], x8: vec![0; k/2], x1: vec![], xm1: vec![], d: vec![0.01, 0.02], s: vec![0; 2] };
+            for v in &mut a.x8 { *v = next(&mut seed) as i32; }
+            let (mut want, mut got) = ([0.0; 112], [0.0; 112]);
+            unsafe {
+                avx2::gemv_generic(m, k2, k, n, &a, 1, 8, &mut want, 0, 2);
+                for g in 0..2 {
+                    if k2 == 4 {
+                        avx2::gemv_fixed::<4>(m, k, n, &a, 1, 8, &mut got, g, g+1);
+                    } else {
+                        avx2::gemv_fixed::<5>(m, k, n, &a, 1, 8, &mut got, g, g+1);
+                    }
+                }
+            }
+            assert!(same_bits(&want, &got), "k2={k2}");
         }
     }
 }
