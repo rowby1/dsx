@@ -299,13 +299,18 @@ impl GpuExperts {
     /// Upload `which` (layer, expert) pairs into one device buffer on `g`, repacked for the fast kernels unless
     /// DSX_OLD_MOE is set.
     pub fn new(g: &Gpu, m: &Model, which: &[(usize, usize)]) -> Result<GpuExperts> {
+        Self::from_arena(g, m, which, None)
+    }
+
+    pub(crate) fn from_arena(g: &Gpu, m: &Model, which: &[(usize, usize)], arena: Option<&Arena>) -> Result<GpuExperts> {
         let c = &m.cfg;
         let cfg = ExpCfg { n_layers: c.n_layers, n_experts: c.n_experts, inter: c.inter, dim: c.dim, lim: c.swiglu_limit, rot: c.expert_rot.iter().enumerate().fold(0u64, |m, (l, &r)| m | ((r as u64) << l)) };
         let items: Vec<((usize, usize), RawExpert)> = which
             .iter()
             .map(|&(l, e)| {
                 let x = &m.layers[l].experts[e];
-                ((l, e), RawExpert { gate: x.gate.bytes(), up: x.up.bytes(), down: x.down.bytes(), gu: x.gate.ty, dn: x.down.ty })
+                let [gate, up, down] = arena.and_then(|a| a.get(l, e)).unwrap_or_else(|| [x.gate.bytes(), x.up.bytes(), x.down.bytes()]);
+                ((l, e), RawExpert { gate, up, down, gu: x.gate.ty, dn: x.down.ty })
             })
             .collect();
         Self::build(g, cfg, &items, std::env::var_os("DSX_OLD_MOE").is_none())
@@ -392,7 +397,7 @@ impl GpuExperts {
         };
         let (cgu, cd) = if split == T16Split::Auto { (T16_SGU_MAX, T16_SD_MAX) } else { (sgu, sd) };
         let t16b = if t16.iter().any(|v| v.is_some()) {
-            for n in ["t16d_prep", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
+            for n in ["qe_prep_gu", "qe_gemv_gu_3", "qe_gemv_gu_4", "qe_gemv_gu_5", "t16d_prep", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
                 k.insert(n, g.kernel(n)?);
             }
             let (p, d, i) = (MAXT * MAXK, c.dim, c.inter);
@@ -832,11 +837,23 @@ impl GpuExperts {
         // cp.async: there the plain kernel is picked by the device arch at run time (the env still overrides).
         let old = g.is_pre_sm80() || std::env::var("DSX_T16_GEMV").is_ok_and(|v| v == "0");
         let gemv = |k2: usize| self.k[if old { ["t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5"] } else { ["t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5"] }[k2 - 3]];
-        for (role, xp, xd, xs) in [(0, b.xpg, b.xdg, b.xsg), (1, b.xpu, b.xdu, b.xsu)] {
-            g.launch(self.k["t16d_prep"], blocks(picks * dim / 256), 128, 0, &[Arg::P(x), Arg::I(0), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(role), Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(kg as i32), Arg::P(xp), Arg::P(xd), Arg::P(xs)])?;
-        }
-        for (role, xp, xd, xs, part) in [(0, b.xpg, b.xdg, b.xsg, b.pg), (1, b.xpu, b.xdu, b.xsu, b.pu)] {
-            g.launch(gemv(kg), blocks(picks * inter / 32 * sgu), 128, 0, &[Arg::P(xp), Arg::P(xd), Arg::P(xs), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(role), Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(sgu as i32), Arg::P(part)])?;
+        static PAIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !old && t == 1 && *PAIR.get_or_init(|| std::env::var("QE_GU").as_deref() == Ok("1")) {
+            let xy = |w| (blocks(w).0, 2, 1);
+            g.launch(self.k["qe_prep_gu"], xy(picks * dim / 256), 128, 0, &[
+                Arg::P(x), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(dim as i32), Arg::I(inter as i32),
+                Arg::I(kg as i32), Arg::P(b.xpg), Arg::P(b.xdg), Arg::P(b.xsg), Arg::P(b.xpu), Arg::P(b.xdu), Arg::P(b.xsu)])?;
+            let pair = ["qe_gemv_gu_3", "qe_gemv_gu_4", "qe_gemv_gu_5"][kg - 3];
+            g.launch(self.k[pair], xy(picks * inter / 32 * sgu), 128, 0, &[
+                Arg::P(b.xpg), Arg::P(b.xdg), Arg::P(b.xsg), Arg::P(b.xpu), Arg::P(b.xdu), Arg::P(b.xsu),
+                Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(sgu as i32), Arg::P(b.pg), Arg::P(b.pu)])?;
+        } else {
+            for (role, xp, xd, xs) in [(0, b.xpg, b.xdg, b.xsg), (1, b.xpu, b.xdu, b.xsu)] {
+                g.launch(self.k["t16d_prep"], blocks(picks * dim / 256), 128, 0, &[Arg::P(x), Arg::I(0), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(role), Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(kg as i32), Arg::P(xp), Arg::P(xd), Arg::P(xs)])?;
+            }
+            for (role, xp, xd, xs, part) in [(0, b.xpg, b.xdg, b.xsg, b.pg), (1, b.xpu, b.xdu, b.xsu, b.pu)] {
+                g.launch(gemv(kg), blocks(picks * inter / 32 * sgu), 128, 0, &[Arg::P(xp), Arg::P(xd), Arg::P(xs), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(role), Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(sgu as i32), Arg::P(part)])?;
+            }
         }
         g.launch(self.k["t16d_post_gu"], blocks(picks * inter / 128), 128, 0, &[Arg::P(b.pg), Arg::P(b.pu), Arg::I(sgu as i32), Arg::P(sel), Arg::P(wts), tab, base, li, e, ki, ti, Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(kg as i32), Arg::F(self.lim), Arg::P(b.h)])?;
         g.launch(self.k["t16d_prep"], blocks(picks * inter / 256), 128, 0, &[Arg::P(b.h), Arg::I(1), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(2), Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(kd as i32), Arg::P(b.xpd), Arg::P(b.xdd), Arg::P(b.xsd)])?;
@@ -976,7 +993,50 @@ impl DirectReader {
     }
 }
 
+// Keep each expert inside a single host registration, including in the preflight size check.
+fn arena_offset(end: usize, size: usize) -> usize {
+    let piece = crate::gpu::HostBuf::PIECE;
+    if end % piece + size > piece { end.next_multiple_of(piece) } else { end }
+}
+
+fn full_arena_fits(sizes: impl Iterator<Item = usize>, cap: usize, room: u64) -> bool {
+    let bytes = sizes.fold(0, |end, size| arena_offset(end, size) + size);
+    bytes > 0 && bytes <= cap && bytes.next_multiple_of(crate::gpu::HostBuf::ALIGN) as u64 <= room
+}
+
+#[cfg(test)]
+mod arena_first_tests {
+    use super::*;
+
+    #[test]
+    fn full_budget_and_available_ram_are_both_required() {
+        let page = crate::gpu::HostBuf::ALIGN as u64;
+        assert!(full_arena_fits([1, 2].into_iter(), 3, page));
+        assert!(!full_arena_fits([1, 2].into_iter(), 2, page));
+        assert!(!full_arena_fits([1, 2].into_iter(), 3, page - 1));
+        assert!(!full_arena_fits([1].into_iter(), 1, 0));
+    }
+
+    #[test]
+    fn registration_padding_counts_toward_the_cap() {
+        let piece = crate::gpu::HostBuf::PIECE;
+        assert!(full_arena_fits([piece - 1, 1].into_iter(), piece, piece as u64));
+        assert!(!full_arena_fits([piece - 1, 2].into_iter(), piece + 1, u64::MAX));
+        assert!(full_arena_fits([piece - 1, 2].into_iter(), piece + 2, u64::MAX));
+    }
+}
+
 impl Arena {
+    pub(crate) fn fits(m: &Model, order: &[(usize, usize)], cap: usize) -> bool {
+        // The server separately checks its configured session budget before model load.
+        let reserve = 8_000_000_000;
+        let room = crate::tier::ram_headroom_with_reserves(reserve, reserve);
+        full_arena_fits(order.iter().map(|&(l, e)| {
+            let x = &m.layers[l].experts[e];
+            x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len()
+        }), cap, room)
+    }
+
     /// Copy `which` experts (in that order) until `cap` bytes; returns the arena and the experts that did not fit.
     pub fn new(m: &Model, which: &[(usize, usize)], cap: usize) -> Result<(Arena, Vec<(usize, usize)>)> {
         let size = |l: usize, e: usize| {
@@ -986,11 +1046,9 @@ impl Arena {
         let mut take = vec![];
         let mut rest = vec![];
         let mut tot = 0usize;
-        let piece = crate::gpu::HostBuf::PIECE;
         for &(l, e) in which {
             let s = size(l, e);
-            // no expert crosses a registration piece of the buffer (copies of it would fail)
-            let off = if tot / piece != (tot + s - 1) / piece { (tot / piece + 1) * piece } else { tot };
+            let off = arena_offset(tot, s);
             if off + s <= cap {
                 take.push((l, e, off));
                 tot = off + s;

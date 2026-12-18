@@ -223,7 +223,8 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
     use dsx::cpu::moe::t16prof::{CALL, MARKS, T, on};
     use std::sync::atomic::Ordering::Relaxed;
     use GType::*;
-    dsx::cpu::pool::pin_to(dsx::cpu::pool::WORKER_CPU);
+    dsx::cpu::pool::pin_to(dsx::cpu::pool::topology().worker);
+    println!("isa={:?}", dsx::cpu::qdot::isa());
     let nes: Vec<usize> = std::env::var("CPUB_NE").unwrap_or("1,2,3,4,6".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
     let calls: usize = std::env::var("CPUB_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let th: usize = std::env::var("CPUB_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(14);
@@ -270,6 +271,9 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
                 }
             }
             let ms = tot / calls as f64 * 1e3;
+            assert!(out.iter().all(|x| x.is_finite()));
+            let hash = out.iter().fold(0u64, |h,x| h.wrapping_mul(1000003) ^ x.to_bits() as u64);
+            println!("hash {hash:016x}");
             println!("  ne={ne}: {ms:.3} ms per call, {:.1} GB/s", bytes as f64 / tot / 1e9);
             if on() {
                 let a: Vec<f64> = acc.iter().map(|v| v / calls as f64 / 1e3).collect();
@@ -278,6 +282,7 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
             }
         }
     }
+    if std::env::var_os("SKIP_RAM").is_some() { return; }
     // the ceiling: a pure read of 1 GB (u64 sums, 64 KB per claim) on the same threads
     drop(moe);
     let pool = Pool::new(&dsx::cpu::pool::P_CORES[..th], Duration::from_millis(50));

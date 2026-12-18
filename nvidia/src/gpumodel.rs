@@ -175,6 +175,28 @@ pub struct GpuModel<'m> {
     topk: crate::topk::TopK,
     topk_scratch: Buf,
     keep: Buf,
+    ix_ids: Buf,
+    ix_pairs: Buf,
+    ix_pack: bool,
+    ix_max: bool,
+    ix_mode: usize,
+    // Opt-in single-token kernels. Keep existing numerical paths by default.
+    parallel_tail: bool,
+    ob_post: bool,
+    qb_rotate: bool,
+    shared_gu: bool,
+    fast_host: Option<crate::gpu::HostBuf>,
+    fast_scan: bool,
+    // Only skip candidate selection. Finish outstanding copies and publish
+    // residency flags every step, even on steps with no new replacements.
+    adapt_policy: u8,
+    request_step: u64,
+    last_swaps: usize,
+    throttle_next: bool,
+    pub adapt_runs: u64,
+    pub adapt_scan_s: f64,
+    use_host: bool,
+    pub lc_hash: Option<u64>,
     topk_k: usize,
     /// sync-free expert handoff (GGUF models): mapped exchange buffer, CPU worker thread, sequence base
     xch: Option<&'static crate::handoff::Xch>,
@@ -338,7 +360,55 @@ pub struct Placement {
     pub rank: Option<std::path::PathBuf>,
 }
 
+// Optional per-shape decoder test. Resolve and validate each choice only once.
+fn qe_shape(shape: &'static str) -> Option<(&'static str, u32)> {
+    type Choice = std::sync::OnceLock<Option<(&'static str, u32)>>;
+    static OA: Choice = Choice::new();
+    static OB: Choice = Choice::new();
+    static QB: Choice = Choice::new();
+    let key = match shape { "oa" => &OA, "ob" => &OB, "qb" => &QB, _ => return None };
+    *key.get_or_init(|| {
+        let value = std::env::var(format!("QE_{}",shape.to_uppercase())).ok()?;
+        let name = format!("qe_{shape}_{value}");
+        let kernel = KERNELS.iter().copied().find(|&v| v == name)?;
+        let threads = value.split('_').next()?.parse().ok()?;
+        eprintln!("projection kernel {kernel}");
+        Some((kernel, threads))
+    })
+}
+
 pub const KERNELS: &[&str] = &[
+    "ix_tc_parallel", "q8_ob_post_512", "q8_qb_rotate_256", "q8_shared_gu_256",
+    "ix_tc","ix_gather","ix_vec","ix_shared","ix_max","ix_vec_max","ix_shared_max","ix_vec_gather","ix_shared_gather",
+    "qe_oa_64_1",
+    "qe_oa_128_1",
+    "qe_oa_256_1",
+    "qe_oa_512_1",
+    "qe_ob_64_1",
+    "qe_ob_64_2",
+    "qe_ob_64_4",
+    "qe_ob_128_1",
+    "qe_ob_128_2",
+    "qe_ob_128_4",
+    "qe_ob_256_1",
+    "qe_ob_256_2",
+    "qe_ob_256_4",
+    "qe_ob_512_1",
+    "qe_ob_512_2",
+    "qe_ob_512_4",
+    "qe_qb_64_1",
+    "qe_qb_64_2",
+    "qe_qb_64_4",
+    "qe_qb_128_1",
+    "qe_qb_128_2",
+    "qe_qb_128_4",
+    "qe_qb_256_1",
+    "qe_qb_256_2",
+    "qe_qb_256_4",
+    "qe_qb_512_1",
+    "qe_qb_512_2",
+    "qe_qb_512_4",
+
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
@@ -535,6 +605,25 @@ impl<'m> GpuModel<'m> {
             // shared by decode (1 row) and the prefill indexer (up to prefill::SUB rows per pass)
             topk_scratch: g.alloc_zeroed(crate::topk::TopK::topk_scratch(max_ctx, c.idx_topk, prefill::SUB).max(crate::topk::TopK::blocks_scratch(max_ctx, c.cand_block, c.cand_blocks, prefill::SUB)).max(64))?,
             keep: g.alloc_zeroed(max_ctx / c.cand_block + 64)?,
+            ix_ids: g.alloc_zeroed(2048 * 4)?,
+            ix_pairs: g.alloc_zeroed(8 * 16384usize.max(max_ctx.div_ceil(8)))?,
+            ix_pack: std::env::var("LC_PACK").as_deref() == Ok("1"),
+            ix_max: std::env::var("LC_MAX").as_deref() == Ok("1"),
+            parallel_tail: std::env::var("DSX_INDEXER_PARALLEL_TAIL").is_ok_and(|v| v == "1"),
+            ob_post: std::env::var("DSX_Q8_OB_POST").is_ok_and(|v| v == "1"),
+            qb_rotate: std::env::var("DSX_Q8_QB_ROTATE").is_ok_and(|v| v == "1"),
+            shared_gu: std::env::var("DSX_Q8_SHARED_GU").is_ok_and(|v| v == "1"),
+            ix_mode: std::env::var("LC_SCORE").ok().and_then(|v|v.parse().ok()).unwrap_or(0usize).min(5),
+            fast_host: if std::env::var("LC_HOST").as_deref() == Ok("1") { Some(crate::gpu::HostBuf::new(4*(c.vocab+c.hc*c.dim+24))?) } else { None },
+            use_host: true,
+            lc_hash: None,
+            adapt_policy: std::env::var("DSX_ADAPT_POLICY").ok().and_then(|s| s.parse::<u8>().ok()).filter(|p| (3..=5).contains(p)).unwrap_or(0),
+            request_step: 0,
+            last_swaps: 0,
+            throttle_next: false,
+            adapt_runs: 0,
+            adapt_scan_s: 0.,
+            fast_scan: std::env::var("LC_SCAN").as_deref() == Ok("1"),
             topk_k: 0,
             xch: None,
             worker: None,
@@ -765,8 +854,33 @@ impl<'m> GpuModel<'m> {
         // GPUs by UUID (stable across CUDA_VISIBLE_DEVICES orders): tiering keeps its measurements per GPU
         let uuids: Vec<String> = std::iter::once(crate::gpu::uuid(ordinal)).chain(aux_g.iter().map(|a| crate::gpu::uuid(a.0.ordinal))).collect();
         let mut tier_stores: Vec<crate::tier::StoreInfo> = vec![];
+        let arena_cap = (pl.arena_gb * 1e9) as usize;
+        let arena_order = || rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
+        let load_arena = |order: &[(usize, usize)]| -> Result<crate::experts::Arena> {
+            m.drop_page_cache();
+            let t = std::time::Instant::now();
+            let (a, rest) = crate::experts::Arena::new(m, order, arena_cap)?;
+            eprintln!("arena: {} experts, {:.1} GB in {:.0} s; {} left in the file", a.len(), a.bytes as f64 / 1e9, t.elapsed().as_secs_f64(), rest.len());
+            // If O_DIRECT was unavailable the arena filled through the mmap: evict those pages again now that the
+            // arena owns the bytes, before the server starts serving at near-full RAM.
+            m.drop_page_cache();
+            Ok(a)
+        };
+        let worker = gm.cpu_moe.is_some() && std::env::var_os("DSX_SYNC_MOE").is_none();
+        let mut early_arena = None;
         if caps.iter().any(|&b| b > 0) {
             let sets = crate::experts::place(m, rank.as_deref(), &caps, &group);
+            // Only adaptive stores need backing copies of every resident expert. With a full
+            // arena, upload directly from those copies instead of reading the GGUF twice.
+            let all_adaptive = gm.adapt > 0 && std::env::var_os("DSX_OLD_MOE").is_none()
+                && aux_g.iter().zip(&sets[1..]).all(|(a, set)| a.2 || set.is_empty());
+            if worker && arena_cap > 0 && all_adaptive && sets.iter().any(|s| !s.is_empty()) {
+                let order = arena_order();
+                if crate::experts::Arena::fits(m, &order, arena_cap) {
+                    eprintln!("arena: loading before GPU experts");
+                    early_arena = Some(load_arena(&order)?);
+                }
+            }
             // staging for in-flight replacements: the largest expert's raw bytes
             let max_raw = (0..c.n_layers)
                 .flat_map(|l| (0..c.n_experts).map(move |e| (l, e)))
@@ -774,7 +888,7 @@ impl<'m> GpuModel<'m> {
                 .max()
                 .unwrap_or(0);
             if !sets[0].is_empty() {
-                let mut s0 = crate::experts::GpuExperts::new(&gm.g, m, &sets[0])?;
+                let mut s0 = crate::experts::GpuExperts::from_arena(&gm.g, m, &sets[0], early_arena.as_ref())?;
                 // DSX_ADAPT_EARLY: replacements start before a token's sync and commit after the next token's, so a stage is
                 // busy for two tokens and twice the stages are needed
                 s0.enable_swaps(&gm.g, if adapt_early() { 2 } else { 1 } * gm.adapt, max_raw)?;
@@ -801,7 +915,7 @@ impl<'m> GpuModel<'m> {
                 if set.is_empty() {
                     continue;
                 }
-                let mut exp = crate::experts::GpuExperts::new(&ga, m, set)?;
+                let mut exp = crate::experts::GpuExperts::from_arena(&ga, m, set, early_arena.as_ref())?;
                 let adaptive = adaptive && exp.is_fast();
                 if adaptive {
                     // DSX_ADAPT_AUX: in-flight replacements on aux GPUs (default DSX_ADAPT)
@@ -833,7 +947,7 @@ impl<'m> GpuModel<'m> {
             gm.bonus = Some(gm.g.upload(&b)?);
             eprintln!("route bias {x} toward GPU-resident experts (changes the model's routing)");
         }
-        if gm.cpu_moe.is_some() && std::env::var_os("DSX_SYNC_MOE").is_none() {
+        if worker {
             // the CPU worker owns the pool from here on
             gm.cpu_moe = None;
             let xch: &'static crate::handoff::Xch = Box::leak(Box::new(crate::handoff::Xch::new(c.dim)?));
@@ -845,8 +959,11 @@ impl<'m> GpuModel<'m> {
                 })
                 .collect();
             let ms: &'static Model = unsafe { std::mem::transmute::<&Model, &'static Model>(m) };
-            let arena: Option<&'static crate::experts::Arena> = if pl.arena_gb > 0.0 {
-                let order: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
+            let arena: Option<&'static crate::experts::Arena> = if let Some(a) = early_arena {
+                Some(Box::leak(Box::new(a)))
+            } else if pl.arena_gb > 0.0 {
+                eprintln!("arena: GPU-first placement");
+                let order = arena_order();
                 // the CPU's experts, and those an adaptive store may evict back to it
                 let adaptive0 = gm.adapt > 0 && gm.exp0.as_ref().is_some_and(|s| s.is_fast());
                 let cpu: Vec<(usize, usize)> = order
@@ -855,14 +972,7 @@ impl<'m> GpuModel<'m> {
                         on_cpu[l][e] || (adaptive0 && gm.exp0.as_ref().unwrap().has(l, e)) || gm.aux.iter().any(|a| a.adaptive && a.exp.has(l, e))
                     })
                     .collect();
-                m.drop_page_cache();
-                let t = std::time::Instant::now();
-                let (a, rest) = crate::experts::Arena::new(m, &cpu, (pl.arena_gb * 1e9) as usize)?;
-                eprintln!("arena: {} experts, {:.1} GB in {:.0} s; {} left in the file", a.len(), a.bytes as f64 / 1e9, t.elapsed().as_secs_f64(), rest.len());
-                // If O_DIRECT was unavailable the arena filled through the mmap: evict those pages again now that the
-                // arena owns the bytes, before the server starts serving at near-full RAM.
-                m.drop_page_cache();
-                Some(Box::leak(Box::new(a)))
+                Some(Box::leak(Box::new(load_arena(&cpu)?)))
             } else {
                 None
             };
@@ -1113,7 +1223,8 @@ impl<'m> GpuModel<'m> {
         let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
         if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
             let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
-            self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
+            let (kernel,warps)=if self.shared_gu && l.sh_gate.cols==5120 && l.sh_up.cols==5120 {("q8_shared_gu_256",8)} else {("gemv_q8r_gu",4)};
+            self.g.launch(self.k[kernel], ((inter as u32).div_ceil(warps), 1, 1), warps*32, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
         } else {
             self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
             self.gemv_t(&l.sh_up, x, u_ptr, t)?;
@@ -1229,6 +1340,31 @@ impl<'m> GpuModel<'m> {
     /// picks replacements and starts them (their copies wait for the token on the side stream); the victims' on_cpu flags
     /// go to `adapt_flags` for after the sync. Finished replacements are committed after the sync (`adapt_commit`).
     fn adapt_step(&mut self) -> Result<()> {
+        let i=self.request_step;
+        self.request_step=i.saturating_add(1);
+        // Policy 3 skips alternate scans. Policy 5 keeps the initial burst and
+        // backs off by just one step after low churn. Policy 4 caps new swaps.
+        if self.adapt_policy==3 && i%2==1 {return Ok(());}
+        if self.adapt_policy==5 && i>=64 && self.throttle_next {
+            self.throttle_next=false;
+            return Ok(());
+        }
+        let started=std::time::Instant::now();
+        let swaps=self.adapt_swaps;
+        self.adapt_select()?;
+        self.last_swaps=self.adapt_swaps-swaps;
+        self.throttle_next=self.last_swaps<4;
+        self.adapt_runs+=1;
+        self.adapt_scan_s+=started.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    pub(crate) fn adapt_policy_id(&self)->u8 {self.adapt_policy}
+    pub(crate) fn start_adapt_request(&mut self) {
+        self.request_step=0;
+        self.throttle_next=false;
+    }
+    fn adapt_select(&mut self) -> Result<()> {
         let ne = self.m.cfg.n_experts;
         let (Some(w), Some(arena)) = (self.worker.as_ref(), self.arena) else { return Ok(()) };
         // replacements in flight on any store, tiering's included
@@ -1239,7 +1375,7 @@ impl<'m> GpuModel<'m> {
         let mut stores: Vec<(&Gpu, &mut crate::experts::GpuExperts)> =
             self.exp0.as_mut().map(|s| (&self.g, s)).into_iter().chain(self.aux.iter_mut().filter(|a| a.adaptive).map(|a| (&a.g, &mut a.exp))).collect();
         // at most `adapt` new replacements per token (the stages hold two tokens' worth)
-        let room: usize = stores.iter().map(|(_, s)| s.swap_room()).sum::<usize>().min(self.adapt);
+        let room: usize = stores.iter().map(|(_, s)| s.swap_room()).sum::<usize>().min(if self.adapt_policy==4 {self.adapt.min(4)}else{self.adapt});
         if room == 0 {
             return Ok(());
         }
@@ -1251,6 +1387,10 @@ impl<'m> GpuModel<'m> {
                 (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && arena.get(l, e).is_some()).then_some((v, l, e))
             })
             .collect();
+        if self.fast_scan && cand.len()>room*4 {
+            cand.select_nth_unstable_by(room*4,|a,b|b.0.total_cmp(&a.0));
+            cand.truncate(room*4);
+        }
         cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         cand.truncate(room * 4);
         // per store: residents by quant types, coldest last (popped first)
@@ -1267,6 +1407,10 @@ impl<'m> GpuModel<'m> {
                     v.entry(s.types(vl, ve).unwrap()).or_default().push((sc(vl, ve), vl, ve));
                 }
                 for x in v.values_mut() {
+                    if self.fast_scan && x.len()>room {
+                        x.select_nth_unstable_by(room,|a,b|a.0.total_cmp(&b.0));
+                        x.truncate(room);
+                    }
                     x.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                 }
                 v
@@ -1803,6 +1947,13 @@ impl<'m> GpuModel<'m> {
             "gemv_q8r_sk" if t == 1 && self.sk1 => "gemv_q8r_sk1",
             k => k,
         };
+        if kname == "gemv_q8r1" && t == 1 {
+            let shape = match (n,cols) { (5120,8192) => "ob", (32768,1280) => "qb", _ => "" };
+            if let Some((name, threads)) = qe_shape(shape) {
+                return self.g.launch(self.k[name], ((n as u32).div_ceil(threads / 32),1,1), threads, 0,
+                    &[Arg::P(wp),Arg::P(x),Arg::P(y),Arg::P(sp)]);
+            }
+        }
         let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
         self.g.launch(
             self.k[kname],
@@ -1962,10 +2113,11 @@ impl<'m> GpuModel<'m> {
         let qb = &l.q_b;
         // off by default (DSX_QB_ROPE=1): on sm_86 its rotation differs from rope by 1 ulp in ~700 of 4096 values
         // (bench/qb_rope.cu on the 3090; exact on the 5090), and window 35's adapt-0 KL moved 0.160876 -> 0.170395
-        if lora.is_none() && self.qb_rope && self.fuse3 && self.q8r1 && qb.ty == GType::Q8_0 && qb.q8r && !qb.act_fp8 && qb.rows >= 2048 && qb.rows % 4 == 0 && hd % 4 == 0 {
+        if lora.is_none() && (self.qb_rope || self.qb_rotate && qb.rows==32768 && qb.cols==1280) && self.fuse3 && self.q8r1 && qb.ty == GType::Q8_0 && qb.q8r && !qb.act_fp8 && qb.rows >= 2048 && qb.rows % 4 == 0 && hd % 4 == 0 {
             let (wp, sp, _) = qb.ptrs(0);
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
-            self.g.launch(self.k["gemv_q8r1_rope"], ((qb.rows / 4) as u32, 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(qb.rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
+            let (kernel,warps)=if self.qb_rotate && qb.rows==32768 && qb.cols==1280 { ("q8_qb_rotate_256",8) } else {("gemv_q8r1_rope",4)};
+            self.g.launch(self.k[kernel], ((qb.rows / warps) as u32, 1, 1), warps as u32*32, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(qb.rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
         } else {
             self.gemv(&l.q_b, self.qr.ptr, self.q.ptr)?;
             if let Some(lo) = &lora {
@@ -2060,7 +2212,11 @@ impl<'m> GpuModel<'m> {
         let gsz = nh * hd / c.o_groups;
         // wo_a's bf16 rounding inside the GEMV (gemv_q8g_bf) when it is the Q8_0 one
         let rounded = l.o_a.q8r && self.fuse2 && lora.is_none();
-        if l.o_a.q8r {
+        if let Some((name, threads)) = qe_shape("oa").filter(|_| rounded && c.o_groups == 8 && c.o_lora == 1024 && gsz == 4096) {
+            let (wp, sp, _) = l.o_a.ptrs(0);
+            self.g.launch(self.k[name], (8192 / (threads/32),1,1), threads, 0,
+                &[Arg::P(wp),Arg::P(self.o.ptr),Arg::P(self.r.ptr),Arg::P(sp)])?;
+        } else if l.o_a.q8r {
             let (wp, sp, _) = l.o_a.ptrs(0);
             self.g.launch(self.k[if rounded { "gemv_q8g_bf" } else { "gemv_q8g" }], (((c.o_groups * c.o_lora) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I((c.o_groups * c.o_lora) as i32), Arg::I(gsz as i32), Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::P(sp)])?;
         } else if l.o_a.q6.is_some() && l.o_a.ty != GType::Q5K && c.o_lora % 16 == 0 {
@@ -2091,6 +2247,13 @@ impl<'m> GpuModel<'m> {
         if let Some(lo) = &lora {
             self.gemv(&l.o_b, self.r.ptr, self.a.ptr)?;
             return self.lora_add(&lo.wo_b, self.r.ptr, c.o_groups * c.o_lora, false, self.a.ptr, d, 1, looped::Z_WOB, lo.scale);
+        }
+        if self.ob_post && self.q8r1 && ob.ty==GType::Q8_0 && ob.q8r && !ob.act_fp8 && ob.rows==5120 && ob.cols==8192 && d==5120 {
+            let (wp,sp,_)=ob.ptrs(0);
+            self.hc_join_main()?;
+            self.g.launch(self.k["q8_ob_post_512"],(320,1,1),512,0,&[Arg::P(wp),Arg::P(self.r.ptr),Arg::P(self.a.ptr),Arg::P(sp),Arg::P(self.h.ptr),Arg::P(self.mix_a.ptr)])?;
+            self.post_attn_done=true;
+            return Ok(());
         }
         if self.fuse4 && self.q8r1 && ob.ty == GType::Q8_0 && ob.q8r && !ob.act_fp8 && ob.rows >= 2048 && ob.rows == c.dim {
             let (wp, sp, _) = ob.ptrs(0);
@@ -2133,16 +2296,55 @@ impl<'m> GpuModel<'m> {
         let end = (t + 1) / ratio;
         let nvis = self.tokp.ptr + 4 * (c.window + if ratio == 1 { 0 } else { 1 }) as u64;
         let kc = self.layers[self.idxk_src].idx_cache.as_ref().unwrap().ptr;
-        self.g.launch(
-            self.k["indexer_score"],
-            ((end as u32).div_ceil(8), 1, 1),
-            256,
-            0,
-            &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
-        )?;
+        let shape = (nh,id)==(32,128);
+        let pack = self.ix_pack && shape && end > 16384 && (c.cand_blocks,c.cand_block,c.idx_topk)==(2048,8,512)
+            && li >= c.cand_layer && ratio==1 && c.cand_layer==20 && c.index_sources.as_slice()==[2,8,14,20,24,28,32,36];
+        let gather = pack && li>c.cand_layer;
+        let maxima = pack && li==c.cand_layer && self.ix_max;
+        // Mixed decode uses Tensor Cores through candidate selection only.
+        let tc = shape && (self.ix_mode == 3 && !pack
+            || self.ix_mode == 4 && li < c.cand_layer
+            || self.ix_mode == 5 && li <= c.cand_layer);
+        if tc {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| eprintln!("indexer: ix_tc BF16/FP32 mode={} layer={li}",self.ix_mode));
+            if maxima {
+                static MAX: std::sync::Once = std::sync::Once::new();
+                MAX.call_once(|| eprintln!("indexer: ix_tc fused max layer={li}"));
+            }
+            // One extra block handles a partial tile with scalar arithmetic.
+            let (name, blocks) = if self.parallel_tail && end >= 16384 {
+                ("ix_tc_parallel", ((end as u32) & !15).div_ceil(64) + u32::from(end % 16 != 0))
+            } else {
+                ("ix_tc", (end as u32).div_ceil(64))
+            };
+            self.g.launch(self.k[name], (blocks,1,1),128,0,
+                &[Arg::P(self.iq.ptr),Arg::P(kc),Arg::P(self.iw.ptr),Arg::P(self.score.ptr),Arg::P(nvis),Arg::I(end as i32),Arg::P(0),Arg::P(if maxima {self.ix_pairs.ptr}else{0})])?;
+        } else if gather || maxima || (shape && self.ix_mode!=0) {
+            let name = if gather { ["ix_gather","ix_vec_gather","ix_shared_gather"] }
+                else if maxima { ["ix_max","ix_vec_max","ix_shared_max"] }
+                else { ["","ix_vec","ix_shared"] }[if self.ix_mode>=4 {1} else {self.ix_mode.min(2)}];
+            self.g.launch(self.k[name], (if gather {2048} else {(end as u32).div_ceil(8)},1,1),256,0,
+                &[Arg::P(self.iq.ptr),Arg::P(kc),Arg::P(self.iw.ptr),Arg::P(if gather {self.ix_pairs.ptr} else {self.score.ptr}),
+                  Arg::P(nvis),Arg::I(end as i32),Arg::P(self.ix_ids.ptr),Arg::P(self.ix_pairs.ptr)])?;
+            if gather {
+                static PACKED: std::sync::Once = std::sync::Once::new();
+                PACKED.call_once(|| eprintln!("indexer: {name} layer={li}"));
+                self.topk.packed_positions(&self.g,self.ix_pairs.ptr,self.comp_idx.ptr)?;
+                self.topk_k=c.idx_topk;
+                return Ok(());
+            }
+        } else {
+            self.g.launch(self.k["indexer_score"], ((end as u32).div_ceil(8),1,1),256,0,
+                &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)])?;
+        }
         let rows = crate::topk::Rows { scores: self.score.ptr, lds: end, rows: 1, ns: 0, n_max: end };
         if li == c.cand_layer {
-            self.topk.blocks(&self.g, &rows, c.cand_block, c.cand_blocks, self.keep.ptr, end.div_ceil(c.cand_block), self.topk_scratch.ptr)?;
+            if pack {
+                self.topk.kept_ids(&self.g,&rows,self.ix_ids.ptr,self.topk_scratch.ptr,if maxima { self.ix_pairs.ptr } else {0})?;
+            } else {
+                self.topk.blocks(&self.g, &rows, c.cand_block, c.cand_blocks, self.keep.ptr, end.div_ceil(c.cand_block), self.topk_scratch.ptr)?;
+            }
         }
         let mask = if li > c.cand_layer { self.keep.ptr } else { 0 };
         self.topk.topk(&self.g, &rows, c.idx_topk, mask, end.div_ceil(c.cand_block), c.cand_block, self.comp_idx.ptr, c.idx_topk, self.topk_scratch.ptr)?;
@@ -2360,7 +2562,14 @@ impl<'m> GpuModel<'m> {
                 self.adapt_step()?;
             }
             self.adapt_s += t.elapsed().as_secs_f64();
-            let l = self.g.download::<f32>(self.logits.ptr, self.m.cfg.vocab)?;
+            let l = if let Some(host)=self.fast_host.as_mut().filter(|_| self.use_host) {
+                let c=&self.m.cfg;
+                let off=c.hc*c.dim+24;
+                let y=&mut host.as_mut_slice::<f32>()[off..off+c.vocab];
+                self.g.dtoh(y,self.logits.ptr)?;
+                self.g.sync()?;
+                y.to_vec()
+            } else { self.g.download::<f32>(self.logits.ptr, self.m.cfg.vocab)? };
             let t = std::time::Instant::now();
             if self.adapt > 0 || self.tier_swap {
                 self.adapt_commit()?;
@@ -2381,6 +2590,9 @@ impl<'m> GpuModel<'m> {
             Ok(l)
         });
         if let Ok(l) = &r {
+            if let Some(hash)=self.lc_hash.as_mut() {
+                for x in l { *hash=(*hash ^ u64::from(x.to_bits())).wrapping_mul(1099511628211); }
+            }
             if l.iter().any(|v| !v.is_finite()) && !self.warned_nan {
                 self.warned_nan = true;
                 eprintln!("warning: non-finite logits at position {} (token {token}); the routers fall back to valid experts", self.pos);
@@ -2434,6 +2646,16 @@ impl<'m> GpuModel<'m> {
             hp[w + 1] = ((t + 1) / 2) as i32;
             self.g.htod(self.tokp.ptr, &hp[..w + 2])?;
         }
+        if let Some(host)=self.fast_host.as_mut().filter(|_| self.use_host) {
+            let h=host.as_mut_slice::<f32>();
+            m.embed.dequant(token as usize,&mut h[..d]);
+            for j in 1..c.hc { h.copy_within(0..d,j*d); }
+            let len=d*c.hc;
+            h[len..len+24].fill(0.);
+            h[len]=1.;
+            self.g.htod(self.h.ptr,&h[..len])?;
+            self.g.htod(self.mix_f.ptr,&h[len..len+24])?;
+        } else {
         let mut e = vec![0f32; d];
         m.embed.dequant(token as usize, &mut e);
         let h: Vec<f32> = (0..c.hc).flat_map(|_| e.iter().cloned()).collect();
@@ -2442,6 +2664,7 @@ impl<'m> GpuModel<'m> {
         let mut pre = vec![0f32; 24];
         pre[0] = 1.0;
         self.g.htod_sync(self.mix_f.ptr, &pre)?;
+        }
         // GPU1's work for the token is enqueued after GPU0's layer-0 attention (below): it cannot start before layer 0's
         // router publishes, and enqueueing it first (~0.15 ms of host calls) kept GPU0 idle at the token's start
         let mut aux_pending = self.worker.is_some() && !self.skip_experts;
@@ -2974,7 +3197,7 @@ impl GpuModel<'_> {
         };
         let rings = match arena.allocate(ring_total) {
             Ok(e) => e,
-            Err(e) => return Err(anyhow::anyhow!("{e}")),
+            Err(e) => return Err(anyhow::Error::new(e)),
         };
         bytes += rings.len();
         let states = if state_total > 0 {
@@ -2985,7 +3208,7 @@ impl GpuModel<'_> {
                 }
                 Err(e) => {
                     cleanup(arena, rings, None, vec![], vec![]);
-                    return Err(anyhow::anyhow!("{e}"));
+                    return Err(anyhow::Error::new(e));
                 }
             }
         } else {
@@ -3004,7 +3227,7 @@ impl GpuModel<'_> {
                     }
                     Err(e) => {
                         cleanup(arena, rings, states, comp, idx);
-                        return Err(anyhow::anyhow!("{e}"));
+                        return Err(anyhow::Error::new(e));
                     }
                 }
             } else {
@@ -3019,7 +3242,7 @@ impl GpuModel<'_> {
                     Err(e) => {
                         comp.push(c);
                         cleanup(arena, rings, states, comp, idx);
-                        return Err(anyhow::anyhow!("{e}"));
+                        return Err(anyhow::Error::new(e));
                     }
                 }
             } else {

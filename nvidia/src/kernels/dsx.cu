@@ -826,6 +826,8 @@ extern "C" __global__ void indexer_score(const float *q, const __nv_bfloat16 *k,
   if (lane == 0) sc[s] = tot;
 }
 
+#include "prefill_indexer.cuh"
+
 // ---------------------------------------------------------------- compressor (ratio 2 pooling)
 // kv_state/score_state: [ratio][hd] f32; writes pooled latent (bf16-rounded) into out. grid 1, block 512
 extern "C" __global__ void compress_pool(const float *kv_state, const float *score_state, float *out, int ratio, int hd) {
@@ -1369,6 +1371,8 @@ extern "C" __global__ void signal_host(volatile uint32_t *flag, uint32_t v) {
 }
 
 #include "topk.cuh"
+#include "prefill_pack.cuh"
+#include "idx_expt.cuh"
 
 // h = bf16(silu(min(g,lim)) * clamp(u,-lim,lim) * w), one token, scalar routing weight
 extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, int inter, float lim, float w) {
@@ -1956,10 +1960,10 @@ extern "C" __global__ void hc_reduce_finish(const float *part, float *mixes, int
 
 // gemv_q8r for at most TT tokens, with up to U of a lane's 16-byte loads issued before any is used: the same per-chunk
 // arithmetic in the same order, so outputs are bit-identical to gemv_q8r (bench/q8h_gemv.cu has the U > 1 variants).
-template <int TT, int U>
+template <int TT, int U, int WARPS = 4, bool POST=false>
 __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
-                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
-  int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d, float *h=nullptr, const float *mix=nullptr) {
+  int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
@@ -2000,7 +2004,10 @@ __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, con
   for (int t = 0; t < TT; t++) {
     if (t < T) {
       float s = warp_sum(acc[t]);
-      if (lane == 0) y[(size_t)t * ldy + r] = s;
+      if (lane == 0) {
+        y[(size_t)t * ldy + r] = s;
+        if constexpr (POST) hc_post_elem(h,r,rows,mix,s);
+      }
     }
   }
 }
@@ -2131,10 +2138,10 @@ extern "C" __global__ void __launch_bounds__(128) gemv_q8u(const int8_t *__restr
 }
 
 // Q8_0 repacked with grouped input: row r reads x + (r / rpg) * xgs (the block-diagonal wo_a in one launch)
-template <bool RND>
+template <bool RND, int WARPS = 4>
 __device__ __forceinline__ void gemv_q8g_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                               int rows, int k, int rpg, int xgs, const __half *__restrict__ d) {
-  int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
@@ -2744,4 +2751,107 @@ extern "C" __global__ void chase(const uint32_t *__restrict__ next, int steps, u
   uint32_t i = 0;
   for (int s = 0; s < steps; s++) i = __ldcg(next + i);
   *out = i;
+}
+
+// Fixed shapes for the 1017 Q8_0 checkpoint. Row and reduction orders stay unchanged.
+extern "C" __global__ void qe_oa_64_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8g_body<true,2>(qs,x,y,8192,4096,1024,4096,d); }
+extern "C" __global__ void qe_oa_128_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8g_body<true,4>(qs,x,y,8192,4096,1024,4096,d); }
+extern "C" __global__ void qe_oa_256_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8g_body<true,8>(qs,x,y,8192,4096,1024,4096,d); }
+extern "C" __global__ void qe_oa_512_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8g_body<true,16>(qs,x,y,8192,4096,1024,4096,d); }
+extern "C" __global__ void qe_ob_64_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,2>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_64_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,2>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_64_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,2>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_128_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,4>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_128_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,4>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_128_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,4>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_256_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,8>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_256_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,8>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_256_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,8>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_512_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,16>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_512_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,16>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_ob_512_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,16>(qs,x,y,5120,8192,1,8192,5120,d); }
+extern "C" __global__ void qe_qb_64_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,2>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_64_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,2>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_64_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,2>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_128_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,4>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_128_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,4>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_128_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,4>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_256_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,8>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_256_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,8>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_256_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,8>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_512_1(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,1,16>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_512_2(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,2,16>(qs,x,y,32768,1280,1,1280,32768,d); }
+extern "C" __global__ void qe_qb_512_4(const int8_t *qs, const float *x, float *y, const __half *d) { gemv_q8h_body<1,4,16>(qs,x,y,32768,1280,1,1280,32768,d); }
+
+extern "C" __global__ void q8_ob_post_512(const int8_t *q,const float *x,float *y,const __half *d,float *h,const float *m) {
+  gemv_q8h_body<1,4,16,true>(q,x,y,5120,8192,1,8192,5120,d,h,m);
+}
+extern "C" __global__ void q8_qb_rotate_256(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
+                                          int rows, int k, const __half *__restrict__ d, const float *freqs, int hd, int rd,
+                                          int pos) {
+  __shared__ float sv[8];
+  int w = threadIdx.x >> 5, r = blockIdx.x * 8 + w, lane = threadIdx.x & 31;
+  const int8_t *qr = qs + (size_t)r * k;
+  const __half *dr = d + (size_t)r * (k / 32);
+  float acc = 0.f;
+  for (int i = lane * 16; i < k; i += 512) {
+    int4 raw = __ldg((const int4 *)(qr + i));
+    const int8_t *q = (const int8_t *)&raw;
+    float sc = __half2float(dr[i / 32]);
+    float wv[16];
+#pragma unroll
+    for (int j = 0; j < 16; j++) wv[j] = (float)q[j] * sc;
+    const float4 *xp = (const float4 *)(x + i);
+    float4 a = xp[0], b = xp[1], c = xp[2], e = xp[3];
+    acc += wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w + wv[4] * b.x + wv[5] * b.y + wv[6] * b.z + wv[7] * b.w +
+           wv[8] * c.x + wv[9] * c.y + wv[10] * c.z + wv[11] * c.w + wv[12] * e.x + wv[13] * e.y + wv[14] * e.z + wv[15] * e.w;
+  }
+  float v = warp_sum(acc);
+  if (lane == 0) sv[w] = v;
+  __syncthreads();
+  if (threadIdx.x < 8) {
+    int rr = blockIdx.x * 8 + threadIdx.x, c0 = rr % hd;
+    float out = sv[threadIdx.x];
+    if (c0 >= hd - rd) {
+      int p = (c0 - (hd - rd)) >> 1;
+      float ang = (float)pos * freqs[p];
+      float sn, cs;
+      sincosf(ang, &sn, &cs);
+      float a = sv[threadIdx.x & ~1], b = sv[threadIdx.x | 1];
+      out = (threadIdx.x & 1) ? a*sn+b*cs : a*cs-b*sn;
+    }
+    y[rr] = out;
+  }
+}
+
+extern "C" __global__ void q8_shared_gu_256(const int8_t *__restrict__ gq, const __half *__restrict__ gd, const int8_t *__restrict__ uq,
+                                       const __half *__restrict__ ud, const float *__restrict__ x, float *__restrict__ h,
+                                       int inter, int unused, float lim) {
+  constexpr int k=5120;
+  int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (r >= inter) return;
+  float acc[2] = {0.f, 0.f};
+#pragma unroll
+  for (int m = 0; m < 2; m++) {
+    const int8_t *qr = (m ? uq : gq) + (size_t)r * k;
+    const __half *dr = (m ? ud : gd) + (size_t)r * (k / 32);
+    for (int i = lane * 16; i < k; i += 512) {
+      int4 raw = __ldg((const int4 *)(qr + i));
+      const int8_t *q = (const int8_t *)&raw;
+      float sc = __half2float(dr[i / 32]);
+      float w[16];
+#pragma unroll
+      for (int j = 0; j < 16; j++) w[j] = (float)q[j] * sc;
+      const float4 *xp = (const float4 *)(x + i);
+      float4 a = xp[0], b = xp[1], c = xp[2], e = xp[3];
+      acc[m] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w +
+                w[8] * c.x + w[9] * c.y + w[10] * c.z + w[11] * c.w + w[12] * e.x + w[13] * e.y + w[14] * e.z + w[15] * e.w;
+    }
+  }
+  float g = warp_sum(acc[0]), u = warp_sum(acc[1]);
+  if (lane == 0) {
+    float gv = fminf(g, lim);
+    float uv = fminf(fmaxf(u, -lim), lim);
+    h[r] = bf16r(gv / (1.f + expf(-gv)) * uv * 1.f);
+  }
 }

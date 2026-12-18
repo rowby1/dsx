@@ -166,6 +166,8 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     let multi = if args.cache_sessions > 1 {
         let fingerprint = CacheContextFingerprint::build(&args.model, args.overlay.as_deref(), args.vision.as_deref(), &m.cfg, m.engram.is_some());
         let budget = (args.session_cache_gb.max(0.0) * 1e9) as usize;
+        let max_anchors = std::env::var("DSX_MAX_PREFIX_ANCHORS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(MAX_PREFIX_ANCHORS).min(64);
+        eprintln!("prefill: prefix_anchor_limit={max_anchors}");
         let anchors = if args.prefix_anchor_tokens == 0 { 0 } else { args.prefix_anchor_tokens };
         tracing::info!(
             event = "session_cache",
@@ -182,7 +184,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
             HostCacheArena::pinned(budget, SESSION_CACHE_SLAB_BYTES),
             anchors,
             MAX_PROMPT_CHECKPOINTS,
-            MAX_PREFIX_ANCHORS,
+            max_anchors,
         ))
     } else {
         None
@@ -314,6 +316,7 @@ impl Real {
         let mut sampler = Sampler::from_params(p);
         let mut hes = p.hesitation.clone();
         let mut cached_push = |t: u32, _pos: usize| self.cached.push(t);
+        self.gm.start_adapt_request();
         let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), &mut sampler, &mut hes, logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
         profile_steps += if profile { steps } else { 0 };
         self.stats = GenStats { prefill: Some(prefill), decode: Some(td.elapsed()), cached_prompt_tokens: decision.start };
@@ -406,9 +409,40 @@ impl RequestClass {
     }
 }
 
+fn prefix_recovery_enabled() -> bool {
+    std::env::var("DSX_RECOVER_PREFIX").as_deref() == Ok("1")
+}
+
+fn can_rewind_live_branch(
+    class: RequestClass,
+    source: Option<SessionId>,
+    active: Option<SessionId>,
+    point: RewindPoint,
+    raw_lcp: usize,
+) -> bool {
+    class == RequestClass::NewFromPrefix
+        && source.is_some()
+        && source == active
+        && point.kind == StateKind::PrefixAnchor
+        && point.pos > 0
+        && point.pos <= raw_lcp
+}
+
+fn retryable_park_error(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<crate::hostcache::ArenaError>(), Some(crate::hostcache::ArenaError::OutOfBudget { .. }))
+}
+
 /// Park the active lineage into the host arena. Admission runs first (count and byte caps, LRU victims), and the GPU
 /// state is only copied after it succeeded. Returns the parked payload bytes and the wall time in milliseconds.
-fn park_active(gm: &mut GpuModel<'static>, cache: &mut SessionCache, keep: &[SessionId], add_sessions: usize) -> (usize, u64) {
+/// With retain_on_failure, admission or allocation failure leaves the active
+/// source available for an immediate rewind. Copy errors still drop it.
+fn park_active(
+    gm: &mut GpuModel<'static>,
+    cache: &mut SessionCache,
+    keep: &[SessionId],
+    add_sessions: usize,
+    retain_on_failure: bool,
+) -> (usize, u64) {
     let Some(active) = cache.active else { return (0, 0) };
     // prefill-only requests (cancelled before the first step) leave their raw logits in the session entry, not in the
     // decode logits buffer: park what the live state actually produced.
@@ -418,6 +452,9 @@ fn park_active(gm: &mut GpuModel<'static>, cache: &mut SessionCache, keep: &[Ses
     let required = required_arena + required_heap;
     if let Err(e) = cache.plan_admission(keep, required_arena, required_heap, add_sessions) {
         cache.reject_admission(Some(active), e, required);
+        if retain_on_failure {
+            return (0, 0);
+        }
         // the session is not retainable; the caller resets/reuses the GPU state, so the lineage is dropped instead of
         // leaving useless anchors behind. Only hit rate changes, never correctness.
         cache.drop_session(active);
@@ -438,11 +475,35 @@ fn park_active(gm: &mut GpuModel<'static>, cache: &mut SessionCache, keep: &[Ses
             }
         },
     };
-    let parked = match gm.park_state(&mut cache.arena, logits) {
+    // The aggregate payload can fit while individual extents do not fit the
+    // remaining slab spans. Only retry an arena budget error, before any D2H.
+    let recovery = prefix_recovery_enabled();
+    let mut attempt = gm.park_state(&mut cache.arena, logits);
+    if recovery {
+        while attempt.as_ref().is_err_and(retryable_park_error) {
+            let Some(victim) = super::session_policy::eviction_order(&cache.metas(), keep).into_iter().next() else {
+                break;
+            };
+            let Some(retry_logits) = cache.session(active).and_then(|s| s.live_logits.clone()) else {
+                break;
+            };
+            // Each retry removes one inactive, unprotected session. No budget increase.
+            cache.evict_session(victim.id, super::session_policy::EvictionReason::MemoryBudget);
+            attempt = gm.park_state(&mut cache.arena, retry_logits);
+            tracing::info!(victim = victim.id, success = attempt.is_ok(), "retry park after arena pressure");
+        }
+    }
+    let parked = match attempt {
         Ok(p) => p,
         Err(e) => {
             cache.reject_admission_reason(Some(active), "host-allocation-failed", required);
             tracing::warn!(error = %e, "park failed");
+            if recovery {
+                cache.arena.release_empty_slabs();
+            }
+            if retain_on_failure && e.is::<crate::hostcache::ArenaError>() {
+                return (0, 0);
+            }
             cache.drop_session(active);
             cache.active = None;
             return (0, 0);
@@ -597,7 +658,7 @@ fn multi_request(
         });
     }
     let selection = select_session(&matches.iter().map(|m| m.cand).collect::<Vec<_>>());
-    let (class, source_id, raw_lcp, point) = match selection {
+    let (mut class, source_id, raw_lcp, point) = match selection {
         Some(i) => {
             let m = &matches[i];
             let cached_len = cache.session(m.cand.session_id).map_or(0, |s| s.cached.len());
@@ -623,6 +684,16 @@ fn multi_request(
     let mut usable_start = point.pos;
     let mut state_kind = point.kind;
     let mut saved_logits: Option<Vec<f32>> = None;
+    // An active source already holds the best matching KV prefix. Parking only reads it.
+    // If the cache cannot retain the old branch, reuse the live prefix, invalidating
+    // divergent snapshots via the normal mutation path before appending the new tail.
+    if prefix_recovery_enabled() && can_rewind_live_branch(class, source_id, cache.active, point, raw_lcp) {
+        (park_bytes, park_ms) = park_active(gm, cache, &[], 1, true);
+        if cache.active == source_id {
+            tracing::info!(from = point.pos, raw_lcp, "reusing active prefix after park failure");
+            class = RequestClass::Mutate;
+        }
+    }
     let mutated = matches!(class, RequestClass::Mutate);
 
     if class == RequestClass::Mutate {
@@ -631,7 +702,7 @@ fn multi_request(
         if !target_active {
             // switch: park the current active lineage, then restore the target's full backing state
             let keep = [target];
-            let (pb, pm) = park_active(gm, cache, &keep, 0);
+            let (pb, pm) = park_active(gm, cache, &keep, 0, false);
             park_bytes = pb;
             park_ms = pm;
             let idx = cache.session_index(target).ok_or_else(|| anyhow::anyhow!("session cache: mutate target survives admission"))?;
@@ -706,10 +777,10 @@ fn multi_request(
         session_id = Some(target);
     } else if class == RequestClass::NewFromPrefix {
         let source = source_id.ok_or_else(|| anyhow::anyhow!("session cache: prefix source"))?;
-        let source_was_active = cache.active == Some(source);
+        let source_was_active = active_before == Some(source);
         if cache.active.is_some() {
             let keep: Vec<SessionId> = if cache.active == Some(source) { vec![] } else { vec![source] };
-            let (pb, pm) = park_active(gm, cache, &keep, 1);
+            let (pb, pm) = park_active(gm, cache, &keep, 1, false);
             park_bytes = pb;
             park_ms = pm;
         }
@@ -787,7 +858,7 @@ fn multi_request(
     } else {
         // cold start: retain the active lineage first, then reset the physical sequence
         if cache.active.is_some() {
-            let (pb, pm) = park_active(gm, cache, &[], 1);
+            let (pb, pm) = park_active(gm, cache, &[], 1, false);
             park_bytes = pb;
             park_ms = pm;
         }
@@ -913,7 +984,26 @@ fn multi_request(
             }
         }
     };
+    gm.start_adapt_request();
+    let stats=(gm.adapt_s,gm.adapt_scan_s,gm.adapt_runs,gm.adapt_swaps);
+    let ev0=gm.evprof.clone();
+    let picks0=gm.cpu_picks();
     let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
+    let picks1=gm.cpu_picks();
+    if std::env::var_os("DSX_ADAPT_STATS").is_some() {
+        eprintln!("AC4 mode={} runs={} swaps={} scan_ms={:.5} host_ms={:.5} cpu={:.5}",
+            gm.adapt_policy_id(),gm.adapt_runs-stats.2,gm.adapt_swaps-stats.3,
+            (gm.adapt_scan_s-stats.1)*1e3,(gm.adapt_s-stats.0)*1e3,
+            100.*picks1.1.saturating_sub(picks0.1) as f64/picks1.0.saturating_sub(picks0.0).max(1) as f64);
+    }
+    if let (Some(ev),Some(before))=(&gm.evprof,ev0) {
+        let count=ev.get("steps").copied().unwrap_or_default()-before.get("steps").copied().unwrap_or_default();
+        eprintln!("DSX_PROFILE_SERVER_V1 request generated={generated}");
+        eprintln!("DSX_PROFILE_CPU picks_percent={:.6}",100.*picks1.1.saturating_sub(picks0.1) as f64/picks1.0.saturating_sub(picks0.0).max(1) as f64);
+        if count>0. {
+            for (stage,ms) in ev {eprintln!("DSX_PROFILE_EVENT {:?} ms_per_step={:.6}",stage,(ms-before.get(stage).copied().unwrap_or_default())/count);}
+        }
+    }
     let live_logits = raw;
     if let Some(sid) = session_id {
         cache.hit(sid);
@@ -1232,4 +1322,33 @@ fn decode_tokens(
         save_spec_state(dg, ctl);
     }
     Ok((fin, raw, steps))
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::hostcache::ArenaError;
+
+    #[test]
+    fn only_retry_slab_budget_errors() {
+        let budget = ArenaError::OutOfBudget { requested: 256, committed: 1792, budget: 2000 };
+        assert!(retryable_park_error(&anyhow::Error::new(budget)));
+        assert!(!retryable_park_error(&anyhow::Error::new(ArenaError::TooLarge { requested: 4, budget: 3 })));
+        assert!(!retryable_park_error(&anyhow::Error::new(ArenaError::HostAllocation("pinned".into()))));
+        assert!(!retryable_park_error(&anyhow::anyhow!("copy failed")));
+    }
+
+    #[test]
+    fn only_rewind_a_matching_live_anchor() {
+        let branch = RequestClass::NewFromPrefix;
+        let anchor = best_rewind_point(135197, 135199, 131102, Some(135199), &[], &[126976, 131072, 135168]);
+        assert_eq!(anchor.pos, 131072);
+        assert!(can_rewind_live_branch(branch, Some(7), Some(7), anchor, 131102));
+        assert!(!can_rewind_live_branch(branch, Some(7), Some(8), anchor, 131102));
+        assert!(!can_rewind_live_branch(branch, None, None, anchor, 131102));
+        assert!(!can_rewind_live_branch(branch, Some(7), Some(7), anchor, 131071));
+        assert!(!can_rewind_live_branch(RequestClass::Mutate, Some(7), Some(7), anchor, 131102));
+        let cold = best_rewind_point(10, 11, 0, Some(11), &[], &[8]);
+        assert!(!can_rewind_live_branch(branch, Some(7), Some(7), cold, 0));
+    }
 }

@@ -97,3 +97,34 @@ impl TopK {
         }
     }
 }
+
+// Single-row decode. out_mode=1 preserves ascending block IDs and pins the final partial block.
+// Reuse the existing radix selector for packed (ordered score key, original index) pairs.
+impl TopK {
+    pub fn kept_ids(&self, g: &Gpu, r: &Rows, ids: u64, scratch: u64, block_pairs: u64) -> Result<()> {
+        let nb = r.n_max.div_ceil(8);
+        ensure!(r.rows == 1 && r.ns == 0 && nb >= 2048);
+        let (mode, src, temp) = if block_pairs != 0 {
+            (2, block_pairs, scratch)
+        } else if nb > BMAX_SPLIT {
+            let i = |n: usize| Arg::I(n as i32);
+            g.launch(self.bmax, (nb.div_ceil(256) as u32, 1, 1), 256, 0, &[Arg::P(r.scores), i(r.lds), Arg::P(0), i(r.n_max), i(8), Arg::P(scratch), i(nb)])?;
+            (2, scratch, scratch + (nb * 8) as u64)
+        } else {
+            (1, 0, scratch)
+        };
+        self.run(g, r, mode, src, nb, 2048, 8, 0, 0, 1, ids, 2048, 0, 0, temp)
+    }
+
+    pub fn packed_positions(&self, g: &Gpu, pairs: u64, pos: u64) -> Result<()> {
+        let r = Rows { scores: 0, lds: CHUNK, rows: 1, ns: 0, n_max: CHUNK };
+        self.run(g, &r, 2, pairs, CHUNK, 512, 1, 0, 0, 1, pos, 512, 0, 0, 0)
+    }
+}
+
+impl TopK {
+    pub fn prefill_packed(&self, g: &Gpu, rows: usize, pairs: u64, pos: u64) -> Result<()> {
+        let r = Rows { scores: 0, lds: CHUNK, rows, ns: 0, n_max: CHUNK };
+        self.run(g, &r, 2, pairs, CHUNK, 512, 1, 0, 0, 1, pos, 512, 0, 0, 0)
+    }
+}

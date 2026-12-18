@@ -191,6 +191,11 @@ impl CpuMoe {
 
     /// x [t][dim]; w [expert][t] routing weights (0 = token not routed there); out [t][dim] +=.
     pub fn forward(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32]) {
+        self.forward_with_caller(ex, dim, x, t, w, out, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_caller(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32], assist: bool) {
         assert!(t <= MAX_TOKENS && x.len() == t * dim && w.len() == ex.len() * t && out.len() == t * dim);
         if ex.is_empty() {
             return;
@@ -199,7 +204,7 @@ impl CpuMoe {
         assert!(inter % QK == 0 && dim % RD == 0);
         let ne = ex.len();
         if crate::t16::k2(ex[0].gu).is_some() {
-            return self.forward_t16(ex, dim, inter, x, t, w, out);
+            return self.forward_t16(ex, dim, inter, x, t, w, out, assist && t == 1 && !t16prof::on());
         }
         let gu: Vec<GType> = ex.iter().map(|e| e.gu).collect();
         self.xa.reset(t, dim, &gu);
@@ -252,7 +257,7 @@ impl CpuMoe {
     /// expert's outputs applies the output Hadamard, svh and SwiGLU and prepares that block of h for down; barrier
     /// (none with T16Sched::pipe); down in units of 128 outputs (8 tile columns), each worker owning its outputs.
     #[allow(clippy::too_many_arguments)]
-    fn forward_t16(&mut self, ex: &[ExpertW], dim: usize, inter: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32]) {
+    fn forward_t16(&mut self, ex: &[ExpertW], dim: usize, inter: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32], assist: bool) {
         t16prof::call(0);
         let ne = ex.len();
         for e in ex {
@@ -305,7 +310,7 @@ impl CpuMoe {
         let groups = dim / 256;
         // gate / up units: 4 tile columns (64 outputs), then (T16Sched) each expert's last columns in units of `tw`, about
         // `tper` per worker: workers finish within one unit of each other, ~20 us a call with 4-column units throughout
-        let th = self.pool.threads();
+        let th = self.pool.threads() + usize::from(assist);
         let cols = inter / 16;
         let T16Sched { tw, tper, pipe } = self.t16_sched;
         let tail = if tper == 0 { 0 } else { ((tper * th * tw).div_ceil(ne).div_ceil(4) * 4).clamp(4, cols) };
@@ -430,7 +435,11 @@ impl CpuMoe {
             t16prof::mark(c.id, 5);
         };
         t16prof::call(1);
-        self.pool.run(&work);
+        if assist {
+            self.pool.run_with_caller(&work);
+        } else {
+            self.pool.run(&work);
+        }
         t16prof::call(2);
     }
 }
@@ -928,6 +937,9 @@ mod tests {
             for sched in [T16Sched { tper: 2, tw: 1, pipe: true }, T16Sched { tper: 1, tw: 2, pipe: false }, T16Sched { tper: 0, tw: 1, pipe: true }, T16Sched { tper: 3, tw: 1, pipe: true }] {
                 moe.t16_sched = sched;
                 let mut got = vec![0f32; t * dim];
+                moe.forward_with_caller(&ew, dim, &x, t, &w, &mut got, true);
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "assisted {sched:?}, t {t} ne {ne}");
+                got.fill(0.0);
                 moe.forward(&ew, dim, &x, t, &w, &mut got);
                 assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{sched:?}, t {t} ne {ne}: differs from the barrier schedule");
             }

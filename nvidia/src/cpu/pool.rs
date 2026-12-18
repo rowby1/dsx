@@ -38,7 +38,7 @@ impl Ctx<'_> {
     pub fn barrier(&self) {
         let sh = self.sh;
         let g = sh.bar_gen.0.load(Acquire);
-        if sh.bar_count.0.fetch_add(1, AcqRel) == sh.n - 1 {
+        if sh.bar_count.0.fetch_add(1, AcqRel) == self.n - 1 {
             sh.bar_count.0.store(0, Relaxed);
             sh.bar_gen.0.store(g + 1, Release);
         } else {
@@ -236,6 +236,17 @@ impl Pool {
 
     /// Run `f` on every worker (ctx.id = 0..n) and wait for all of them.
     pub fn run<F: Fn(&Ctx) + Sync>(&self, f: &F) {
+        self.dispatch(f, false);
+    }
+
+    /// Run on the pool plus its caller. Barrier membership is per invocation,
+    /// while the completion counter still counts only the persistent workers.
+    pub(super) fn run_with_caller<F: Fn(&Ctx) + Sync>(&self, f: &F) {
+        let n = self.sh.n + 1;
+        self.dispatch(&|c: &Ctx| f(&Ctx { id: c.id, n, sh: c.sh }), true);
+    }
+
+    fn dispatch<F: Fn(&Ctx) + Sync>(&self, f: &F, assist: bool) {
         let sh = &*self.sh;
         let job: *const (dyn Fn(&Ctx) + Sync + '_) = f;
         // lifetime erased: we do not return before every worker has finished with it
@@ -245,6 +256,13 @@ impl Pool {
         for (i, t) in self.threads.iter().enumerate() {
             if sh.sleeping[i].0.load(SeqCst) {
                 t.unpark();
+            }
+        }
+        if assist {
+            let ctx = Ctx { id: sh.n, n: sh.n + 1, sh };
+            // Unwinding here would invalidate the job borrowed by workers.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&ctx))).is_err() {
+                std::process::abort();
             }
         }
         while sh.done.0.load(Acquire) != sh.n {
