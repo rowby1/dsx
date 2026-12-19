@@ -3,7 +3,7 @@ use super::{Gpu, IndexPeer, PeerEvents};
 use anyhow::Result;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Mode {
+pub(super) enum Mode {
     Off,
     Auto,
     On,
@@ -18,7 +18,7 @@ impl Mode {
         }
     }
 
-    fn read(name: &str) -> Self {
+    pub(super) fn read(name: &str) -> Self {
         match std::env::var(name) {
             Ok(v) if matches!(v.as_str(), "auto" | "0" | "1") => Self::parse(Some(&v)),
             Err(std::env::VarError::NotPresent) => Self::parse(None),
@@ -80,6 +80,7 @@ pub(super) fn setup(main: &Gpu, aux: &Gpu, can_balance: bool, can_index: bool) -
     let events = (|| -> Result<PeerEvents> {
         Ok(PeerEvents {
             balance,
+            nvlink: fast,
             sum_read: main.event()?,
             sum_ready: aux.event()?,
             indices_uploaded: aux.event()?,

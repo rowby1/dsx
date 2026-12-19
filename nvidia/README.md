@@ -69,14 +69,35 @@ decision, timings and enabled features. These checks run at startup only.
 | `DSX_PREFILL_P2P` | Check correctness and speed | Skip probing and disable all peer paths | Check correctness only |
 | `DSX_PREFILL_PEER_BALANCE` | Enable on confirmed NVLink | Disable | Allow on other verified links |
 | `DSX_PREFILL_PEER_INDEXER` | Enable on confirmed NVLink | Disable | Allow on other verified links |
+| `DSX_PREFILL_ATTENTION_TP` | Enable on eligible NVLink pairs | Disable | Request the same guarded path |
 
-The last two settings require an accepted peer path. DSX matches CUDA UUIDs to
+The last three settings require an accepted peer path. DSX matches CUDA UUIDs to
 `nvidia-smi topo -m` using the device list from `nvidia-smi`. If topology is
 unavailable, only direct transfers are automatic. Expert balancing requires
 two GPUs with streaming enabled on the auxiliary GPU and can change floating
 point summation order. Indexer splitting still requires eligible dense BF16
 queries and sufficient scratch. Selection runs locally on each GPU when it
 fits. These settings do not enable peer transfers during decode.
+
+### Encoder attention on two GPUs
+
+On a verified NVLink pair, the 1214 T16 layout can split Q-B, sparse attention
+and O-A into two groups of 32 heads. Check for `prefill attention TP enabled`
+at startup and `prefill attention TP dispatched` on the first eligible chunk.
+Both `auto` and `1` require confirmed NVLink. Set `DSX_PREFILL_ATTENTION_TP=0`
+to keep the other peer optimizations, or `DSX_PREFILL_P2P=0` to disable all of them.
+
+This path requires two SM80+ GPUs, Q8_0 projections, buffer reuse
+(`DSX_PREFILL_REUSE_BUFFERS=1`), a 4096-token chunk, at most 262144 context
+tokens and no loop adapter. Encoder chunks with fewer than 1024 rows and all
+decoder layers use the existing path. The main GPU owns the KV cache. The
+auxiliary GPU refreshes its temporary copy at each KV source, including after
+session restoration.
+
+Startup reserves 512 MiB on the auxiliary GPU. Automatic placement can hold
+fewer experts and must retain at least 256 MiB of expert capacity. Explicit
+expert budgets are preserved. If startup checks or scratch allocation fail,
+attention stays on the main GPU. Errors during execution propagate normally.
 
 ## Prefill checkpoint
 
