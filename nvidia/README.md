@@ -56,6 +56,28 @@ Implementation filenames below are under `nvidia/src/`. The `../core/src/` entry
 | `handoff.rs` | mapped-memory exchange + CPU expert worker thread |
 | `topk.rs` | GPU radix top-k / candidate blocks for the sparse indexer |
 
+## Automatic CUDA peer transfers for prefill
+
+With auxiliary prefill GPUs, startup checks CUDA peer access and verifies a 1 MiB
+copy in each direction. By default, each direction must also beat pinned host
+staging by at least 10% in median elapsed time across five transfers. A rejected
+pair falls back to host staging. Check the `prefill P2P` startup logs for the
+decision, timings and enabled features. These checks run at startup only.
+
+| Environment variable | Unset or `auto` | `0` | `1` |
+|---|---|---|---|
+| `DSX_PREFILL_P2P` | Check correctness and speed | Skip probing and disable all peer paths | Check correctness only |
+| `DSX_PREFILL_PEER_BALANCE` | Enable on confirmed NVLink | Disable | Allow on other verified links |
+| `DSX_PREFILL_PEER_INDEXER` | Enable on confirmed NVLink | Disable | Allow on other verified links |
+
+The last two settings require an accepted peer path. DSX matches CUDA UUIDs to
+`nvidia-smi topo -m` using the device list from `nvidia-smi`. If topology is
+unavailable, only direct transfers are automatic. Expert balancing requires
+two GPUs with streaming enabled on the auxiliary GPU and can change floating
+point summation order. Indexer splitting still requires eligible dense BF16
+queries and sufficient scratch. Selection runs locally on each GPU when it
+fits. These settings do not enable peer transfers during decode.
+
 ## Prefill checkpoint
 
 The [October 25 profile](../bench/results/2026-10-25-prefill/README.md) measures about 1,008 tok/s for fresh 8K prompts

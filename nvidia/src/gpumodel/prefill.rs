@@ -239,7 +239,10 @@ fn index_partition_bounds() {
     }
 }
 
+mod peer_auto;
+
 struct PeerEvents {
+    balance: bool,
     indices_uploaded: crate::gpu::Event,
     sum_ready: crate::gpu::Event,
     sum_read: crate::gpu::Event,
@@ -247,7 +250,7 @@ struct PeerEvents {
 
 impl AuxPrefill {
     /// `stream`: take a share of the streamed experts (link_gbs > 0 weighs it against the main GPU's link)
-    pub fn new(main: &Gpu, g1: &Gpu, m: &Model, tmax: usize, stream: bool, link_gbs: f64) -> Result<AuxPrefill> {
+    pub fn new(main: &Gpu, g1: &Gpu, m: &Model, tmax: usize, stream: bool, link_gbs: f64, dual: bool, first: bool) -> Result<AuxPrefill> {
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let mut k = std::collections::HashMap::new();
@@ -255,26 +258,10 @@ impl AuxPrefill {
             k.insert(n, g1.kernel(n)?);
         }
         load_optional_kernels(g1, &mut k)?;
-        let peer = if std::env::var("DSX_PREFILL_P2P").as_deref() == Ok("1") {
-            match main.probe_peer(g1) {
-                Ok(()) => {
-                    eprintln!("prefill P2P GPU{} <-> GPU{} verified", main.ordinal, g1.ordinal);
-                    Some(PeerEvents { sum_read: main.event()?, sum_ready: g1.event()?, indices_uploaded: g1.event()? })
-                }
-                Err(e) => { eprintln!("prefill P2P disabled, using host: {e}"); None }
-            }
-        } else { None };
+        let setting = std::env::var("DSX_PREFILL_INDEXER_BF16").ok();
+        let can_index = !g1.is_pre_sm80() && prefill_bf16_enabled(setting.as_deref(), main.is_pre_sm80(), c.idx_heads, c.idx_dim);
+        let (peer, index_peer) = peer_auto::setup(main, g1, stream && dual, can_index && first);
         g1.bind();
-        let index_peer = if peer.is_some() && !g1.is_pre_sm80()
-            && std::env::var("DSX_PREFILL_PEER_INDEXER").as_deref() == Ok("1")
-        {
-            Some(IndexPeer {
-                topk: crate::topk::TopK::new(g1)?,
-                score: g1.kernel("prefill_indexer_score_bf16")?,
-                inputs_ready: main.event()?,
-                index_ready: g1.event()?,
-            })
-        } else { None };
         Ok(AuxPrefill {
             index_peer,
             peer,
@@ -409,11 +396,6 @@ fn stream_main_weight() -> f64 {
 // is billed to PCIe when the transfer goes directly between the GPUs.
 fn peer_work(rows: usize) -> f64 {
     1048576.0 + 8192.0 * rows as f64
-}
-
-fn peer_balance_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DSX_PREFILL_PEER_BALANCE").as_deref() == Ok("1"))
 }
 
 fn assign_stream(queued: &mut [f64], bw: &[f64], bytes: f64, work: f64) -> usize {
@@ -1478,8 +1460,7 @@ impl GpuModel<'_> {
         // Only change the split for a verified dual-GPU path with staging.
         // Precharge all resident work before assigning even the first RAM expert.
         let balance = streamers.len() == 1 && self.aux.len() == 1
-            && self.aux[0].pre.as_ref().is_some_and(|p| p.peer.is_some())
-            && peer_balance_enabled();
+            && self.aux[0].pre.as_ref().and_then(|p| p.peer.as_ref()).is_some_and(|p| p.balance);
         if balance {
             queued.fill(0.0);
             for &(e, _, nt) in &spans {

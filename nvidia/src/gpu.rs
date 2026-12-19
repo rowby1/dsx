@@ -8,6 +8,18 @@ use cudarc::driver::sys as cu;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_void};
 
+// Require a margin over timing noise in both directions before opting in.
+fn peer_auto_fast(direct_ns: u128, staged_ns: u128) -> bool {
+    direct_ns > 0 && direct_ns * 10 <= staged_ns * 9
+}
+
+#[test]
+fn peer_auto_margin() {
+    assert!(peer_auto_fast(90, 100));
+    assert!(!peer_auto_fast(91, 100));
+    assert!(!peer_auto_fast(0, 0));
+}
+
 pub fn check(r: cu::CUresult, what: &str) -> Result<()> {
     if r == cu::CUresult::CUDA_SUCCESS {
         return Ok(());
@@ -421,7 +433,7 @@ impl Gpu {
     }
 
     /// Probe the exact stream and directions used by prefill. Undo only access we enabled.
-    pub(crate) fn probe_peer(&self, peer: &Gpu) -> Result<()> {
+    pub(crate) fn probe_peer(&self, peer: &Gpu, auto: bool) -> Result<()> {
         let mut enabled = Vec::new();
         let result = (|| -> Result<()> {
             for (a, b) in [(self, peer), (peer, self)] {
@@ -440,6 +452,7 @@ impl Gpu {
             const N: usize = 256 * 1024;
             let local = self.alloc(N * 4)?;
             let remote = peer.alloc(N * 4)?;
+            let stage = if auto { Some(HostBuf::new(N * 4)?) } else { None };
             for (to_peer, a, b, src, dst) in [(true, self, peer, local.ptr, remote.ptr),
                                              (false, peer, self, remote.ptr, local.ptr)] {
                 let expected: Vec<u32> = (0..N as u32).map(|i| i.wrapping_mul(2654435761) ^ a.ordinal as u32).collect();
@@ -451,6 +464,27 @@ impl Gpu {
                 b.dtoh(&mut got, dst)?;
                 b.sync()?;
                 anyhow::ensure!(got == expected, "GPU{} -> GPU{} data mismatch", a.ordinal, b.ordinal);
+                if let Some(host) = &stage {
+                    // Compare the same payload and endpoints, including both legs of host staging.
+                    let (mut direct, mut staged) = ([0u128; 5], [0u128; 5]);
+                    for i in 0..direct.len() {
+                        let start = std::time::Instant::now();
+                        a.dtoh_ptr(host.host_ptr(), src, N * 4)?;
+                        a.sync()?;
+                        b.htod_ptr(dst, host.host_ptr(), N * 4)?;
+                        b.sync()?;
+                        staged[i] = start.elapsed().as_nanos();
+                        let start = std::time::Instant::now();
+                        self.peer_copy(peer, to_peer, dst, src, N * 4)?;
+                        self.sync()?;
+                        direct[i] = start.elapsed().as_nanos();
+                    }
+                    direct.sort_unstable();
+                    staged.sort_unstable();
+                    eprintln!("prefill P2P GPU{} -> GPU{} 1 MiB median: direct={} ns host={} ns",
+                              a.ordinal, b.ordinal, direct[2], staged[2]);
+                    anyhow::ensure!(peer_auto_fast(direct[2], staged[2]), "less than 10% faster than host staging");
+                }
             }
             Ok(())
         })();
