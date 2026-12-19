@@ -413,6 +413,57 @@ impl Gpu {
         Ok(())
     }
 
+    /// Both transfers run on the main GPU stream, in order with its scratch-buffer users.
+    pub(crate) fn peer_copy(&self, peer: &Gpu, to_peer: bool, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        self.bind();
+        let (to, from) = if to_peer { (peer, self) } else { (self, peer) };
+        unsafe { check(cu::cuMemcpyPeerAsync(dst, to.ctx, src, from.ctx, bytes, self.stream), "cuMemcpyPeerAsync") }
+    }
+
+    /// Probe the exact stream and directions used by prefill. Undo only access we enabled.
+    pub(crate) fn probe_peer(&self, peer: &Gpu) -> Result<()> {
+        let mut enabled = Vec::new();
+        let result = (|| -> Result<()> {
+            for (a, b) in [(self, peer), (peer, self)] {
+                let mut can = 0;
+                unsafe {
+                    check(cu::cuDeviceCanAccessPeer(&mut can, a.ordinal, b.ordinal), "cuDeviceCanAccessPeer")?;
+                    anyhow::ensure!(can != 0, "GPU{} cannot access GPU{}", a.ordinal, b.ordinal);
+                    a.bind();
+                    match cu::cuCtxEnablePeerAccess(b.ctx, 0) {
+                        cu::CUresult::CUDA_SUCCESS => enabled.push((a, b)),
+                        cu::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => (),
+                        e => check(e, "cuCtxEnablePeerAccess")?,
+                    }
+                }
+            }
+            const N: usize = 256 * 1024;
+            let local = self.alloc(N * 4)?;
+            let remote = peer.alloc(N * 4)?;
+            for (to_peer, a, b, src, dst) in [(true, self, peer, local.ptr, remote.ptr),
+                                             (false, peer, self, remote.ptr, local.ptr)] {
+                let expected: Vec<u32> = (0..N as u32).map(|i| i.wrapping_mul(2654435761) ^ a.ordinal as u32).collect();
+                let mut got = vec![0u32; N];
+                a.htod_sync(src, &expected)?;
+                b.htod_sync(dst, &got)?;
+                self.peer_copy(peer, to_peer, dst, src, N * 4)?;
+                self.sync()?;
+                b.dtoh(&mut got, dst)?;
+                b.sync()?;
+                anyhow::ensure!(got == expected, "GPU{} -> GPU{} data mismatch", a.ordinal, b.ordinal);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for (a,b) in enabled {
+                a.bind();
+                unsafe { cu::cuCtxDisablePeerAccess(b.ctx); }
+            }
+        }
+        self.bind();
+        result
+    }
+
     pub fn dtod(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
         self.bind();
         unsafe { check(cu::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.stream), "cuMemcpyDtoDAsync") }
