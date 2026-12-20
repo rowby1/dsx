@@ -773,8 +773,12 @@ impl GpuModel<'_> {
     /// Attention runs batched as in prefill; the experts go through the decode handoff (main GPU / aux GPUs / CPU).
     pub fn verify(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!tokens.is_empty() && tokens.len() <= crate::handoff::MAXT && self.worker.is_some(), "verify: 1..=8 tokens, handoff path");
-        self.verify_t = tokens.len();
+        // commit_ready queues the expert table write on the aux stream and
+        // disables the CPU copy immediately. Queue that write BEFORE the
+        // consumers, or the first batch after a swap can miss both copies.
+        self.adapt_flush()?;
         self.enqueue_aux(tokens.len())?;
+        self.verify_t = tokens.len();
         self.g.bind();
         let r = self.prefill_pass(pb, tokens, true, true);
         self.verify_t = 0;
@@ -787,7 +791,9 @@ impl GpuModel<'_> {
         if let Some(t) = self.tier {
             t.note_busy();
         }
-        self.adapt_flush()?;
+        if self.verify_t == 0 {
+            self.adapt_flush()?;
+        }
         if pb.stage_off.get() > 0 {
             // the previous pass's staged uploads may still be in flight
             self.g.sync()?;
