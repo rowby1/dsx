@@ -776,7 +776,14 @@ impl GpuModel<'_> {
         // commit_ready queues the expert table write on the aux stream and
         // disables the CPU copy immediately. Queue that write BEFORE the
         // consumers, or the first batch after a swap can miss both copies.
-        self.adapt_flush()?;
+        static OVERLAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if tokens.len() > 1 && *OVERLAP.get_or_init(|| std::env::var("DSX_VERIFY_OVERLAP").as_deref() == Ok("1")) {
+            // As in step(), leave unfinished uploads on the CPU for this
+            // entire pass. Only completed copies change ownership here.
+            self.adapt_commit()?;
+        } else {
+            self.adapt_flush()?;
+        }
         self.enqueue_aux(tokens.len())?;
         self.verify_t = tokens.len();
         self.g.bind();

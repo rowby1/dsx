@@ -181,6 +181,12 @@ pub fn decay() -> f32 {
     *D.get_or_init(|| std::env::var("DSX_DECAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.97))
 }
 
+// A second token in one pass reuses the decoded CPU weight tile. Its
+// marginal CPU cost is lower than a fresh expert, regardless of residence.
+fn batch_credit(earlier: &[i32], expert: i32) -> f32 {
+    if earlier.contains(&expert) { 0.25 } else { 1.0 }
+}
+
 pub fn wall_ns() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
@@ -223,6 +229,7 @@ impl CpuWorker {
                 let mut cm = CpuMoe::new(Pool::new(&cpus, Duration::from_millis(50)));
                 let nl = m.cfg.n_layers;
                 let nv = visits.len();
+                let price_reuse = std::env::var("DSX_VERIFY_PLACE").as_deref() == Ok("1");
                 let deferred_weight = adaptive_defer_weight(std::env::var("DSX_ADAPT_DEFER_WEIGHT").ok().as_deref());
                 if deferred_weight != 1.0 {
                     eprintln!("adaptive: deferred score weight {deferred_weight}");
@@ -336,7 +343,11 @@ impl CpuWorker {
                             let a = &sc[l * ne + e];
                             // Score both resident and offloaded picks by their cost if offloaded.
                             // The final visit has no next layer to hide deferred CPU work.
-                            let credit = adaptive_pick_weight(defer_rank, j, vi + 1 == nv, deferred_weight);
+                            let credit = if price_reuse && nt > 1 {
+                                batch_credit(&sel[..t * top_k], e as i32)
+                            } else {
+                                adaptive_pick_weight(defer_rank, j, vi + 1 == nv, deferred_weight)
+                            };
                             let score = f32::from_bits(a.load(Ordering::Relaxed)) + credit;
                             a.store(score.to_bits(), Ordering::Relaxed);
                             pk[0].fetch_add(1, Ordering::Relaxed);
@@ -442,6 +453,13 @@ impl Drop for CpuWorker {
 #[cfg(test)]
 mod adaptive_tests {
     use super::{adaptive_defer_weight, adaptive_pick_weight};
+
+    #[test]
+    fn batch_credit_only_discounts_reuse() {
+        assert_eq!(super::batch_credit(&[], 4), 1.0);
+        assert_eq!(super::batch_credit(&[4, 9, 1], 2), 1.0);
+        assert_eq!(super::batch_credit(&[4, 9, 1], 9), 0.25);
+    }
 
     #[test]
     fn adaptive_weight_validation() {

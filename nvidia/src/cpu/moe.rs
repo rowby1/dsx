@@ -337,8 +337,9 @@ impl CpuMoe {
         let tail = if tper == 0 { 0 } else { ((tper * th * tw).div_ceil(ne).div_ceil(4) * 4).clamp(4, cols) };
         let (big, nbig) = ((cols - tail) / 4, ne * (cols - tail) / 4);
         let ntail = tail / tw;
+        let batch = t > 1 && super::t16k::batch_enabled();
         let work = |c: &Ctx| unsafe {
-            use super::t16k::{gemv_multi, gemv_multi_groups, mul1, post_block, prep_group, scales};
+            use super::t16k::{gemv_multi, gemv_multi_groups, mul1, finish, prepare, scales};
             let (ag, au, ad, gb, ub, hb, outp) = (&ag, &au, &ad, &gb, &ub, &hb, &outp);
             t16prof::mark(c.id, 0);
             // 1. x for gate and up
@@ -350,8 +351,8 @@ impl CpuMoe {
                 let ((e, j), gr) = (units[i / groups], i % groups);
                 let (k2, xr) = (crate::t16::k2(ex[e].gu).unwrap(), &x[toks[e][j] * dim..(toks[e][j] + 1) * dim]);
                 let si = starts[e] + j;
-                prep_group(xr, scales(ex[e].gate, k2, dim, inter).0, gr, &mut *ag.0.add(si));
-                prep_group(xr, scales(ex[e].up, k2, dim, inter).0, gr, &mut *au.0.add(si));
+                prepare(xr, scales(ex[e].gate, k2, dim, inter).0, gr, &mut *ag.0.add(si), batch);
+                prepare(xr, scales(ex[e].up, k2, dim, inter).0, gr, &mut *au.0.add(si), batch);
             }
             t16prof::mark(c.id, 1);
             c.barrier();
@@ -385,14 +386,14 @@ impl CpuMoe {
                         let si = starts[e] + j;
                         let (g, u, h) = (&mut *gb.0.add(si), &mut *ub.0.add(si), &mut *hb.0.add(si));
                         for o in [256 * b, 256 * b + 128] {
-                            post_block(&mut g[o..], svg, o);
-                            post_block(&mut u[o..], svu, o);
+                            finish(&mut g[o..], svg, o, batch);
+                            finish(&mut u[o..], svu, o, batch);
                         }
                         let wt = w[e * t + tok];
                         for r in 256 * b..256 * b + 256 {
                             h[r] = crate::numerics::round_bf16(swiglu(g[r], u[r], wt));
                         }
-                        prep_group(h, scales(ex[e].down, k2d, inter, dim).0, b, &mut *ad.0.add(si));
+                        prepare(h, scales(ex[e].down, k2d, inter, dim).0, b, &mut *ad.0.add(si), batch);
                     }
                     ready[e * nb + b].store(1, Release);
                 }
@@ -445,7 +446,7 @@ impl CpuMoe {
                     }
                     for (j, &tok) in tk.iter().enumerate() {
                         let y = &mut ys[j];
-                        post_block(y, svd, 128 * i);
+                        finish(y, svd, 128 * i, batch);
                         for (r, v) in y.iter().enumerate() {
                             *outp.0.add(tok * dim + 128 * i + r) += v;
                         }
