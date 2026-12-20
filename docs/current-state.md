@@ -79,6 +79,7 @@ used a 256K context; changing `--ctx` changes available expert-cache memory and 
 | `DSX_PREFILL_CPU` | enabled; `0` disables | CPU assistance for short chunks |
 | `DSX_PREFILL_CPU_MAX_N` | 512 | maximum chunk size eligible for CPU assistance |
 | `DSX_ADAPT` | 8 | maximum adaptive expert replacements per token; `0` fixes residency |
+| `DSX_ADAPT_BALANCE` | off | set to `1` to bias new adaptive replacements toward the less busy GPU based on per-layer resident scores. Requires a host arena and exactly one adaptive auxiliary GPU alongside an adaptive main GPU. |
 
 The lookup table and the projection matrices are different weights. Keeping F16 projections does not mean the
 252 GB package stores the large lookup table in F16: that table remains IQ4_NL.

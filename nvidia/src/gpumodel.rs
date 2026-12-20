@@ -8,6 +8,7 @@ use crate::model::{Mat, Model, dot, matvec};
 use crate::numerics::{round_bf16, silu};
 use anyhow::{Context, Result, bail};
 
+mod balance;
 mod dspark;
 mod looped;
 mod prefill;
@@ -167,6 +168,7 @@ pub struct GpuModel<'m> {
     pub t_experts: f64,
     /// experts resident on the main GPU / on the aux GPUs (each in its own context)
     exp0: Option<crate::experts::GpuExperts>,
+    layer_demand: Option<Vec<[f32; 2]>>,
     aux: Vec<Aux>,
     out0: Buf,
     /// per-token constants (window slots, visible compressed rows per ratio), uploaded once per token
@@ -678,6 +680,7 @@ impl<'m> GpuModel<'m> {
             },
             t_experts: 0.0,
             exp0: None,
+            layer_demand: None,
             aux: vec![],
             draft_gpu: -1,
             n_routed: [0; 3],
@@ -1079,6 +1082,16 @@ impl<'m> GpuModel<'m> {
             }
             gm.g.bind();
             gm.xch = Some(xch);
+            if std::env::var("DSX_ADAPT_BALANCE").as_deref() == Ok("1") {
+                let main = gm.exp0.as_ref().is_some_and(|s| s.swap_room() > 0);
+                let aux = matches!(gm.aux.as_slice(), [a] if a.adaptive && a.exp.swap_room() > 0);
+                if balance::enabled(gm.arena.is_some(), gm.adapt, main, aux) {
+                    gm.layer_demand = Some(vec![[0.; 2]; c.n_layers]);
+                    eprintln!("adaptive expert balance enabled: main + auxiliary");
+                } else {
+                    eprintln!("adaptive expert balance off: requires an arena and two adaptive stores");
+                }
+            }
         }
         if std::env::var_os("DSX_EVPROF").is_some() {
             for _ in 0..c.n_layers * EV_N {
@@ -1373,19 +1386,28 @@ impl<'m> GpuModel<'m> {
         cand.truncate(room * 4);
         // per store: residents by quant types, coldest last (popped first)
         type Victims = std::collections::HashMap<(crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>>;
+        let mut demand = self.layer_demand.as_deref_mut().filter(|_| stores.len() == 2);
+        if let Some(scores) = &mut demand {
+            scores.fill([0.; 2]);
+        }
         let rest_now = tier.map_or(0, |t| t.rest_clock());
         let mut victims: Vec<Victims> = stores
             .iter()
-            .map(|(_, s)| {
+            .enumerate()
+            .map(|(device, (_, s))| {
                 let mut v: Victims = Default::default();
                 // one list per type pair, found by a linear search (one or two pairs in practice)
                 let mut lists: Vec<((crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>)> = vec![];
                 for ((vl, ve), ty) in s.residents_typed() {
+                    let score = sc(vl, ve);
+                    if let Some(scores) = &mut demand {
+                        scores[vl][device] += score;
+                    }
                     // an expert tiering exchanged in to take work off a late GPU stays while it rests
                     if tier.is_some_and(|t| t.rests_at(rest_now, vl, ve)) {
                         continue;
                     }
-                    let item = (sc(vl, ve), vl, ve);
+                    let item = (score, vl, ve);
                     match lists.iter_mut().find(|(k, _)| *k == ty) {
                         Some((_, list)) => list.push(item),
                         None => lists.push((ty, vec![item])),
@@ -1414,7 +1436,16 @@ impl<'m> GpuModel<'m> {
                 .filter(|&i| stores[i].1.swap_room() > 0)
                 .filter_map(|i| victims[i].get(&key).and_then(|list| list.last()).map(|&(vs, _, _)| (vs, i)))
                 .min_by(|a, b| a.0.total_cmp(&b.0));
-            let Some((vs, i)) = best else { continue };
+            let Some(best) = best else { continue };
+            let (vs, i) = match &demand {
+                None => best,
+                Some(scores) => balance::choose(scores[l], v, best, |target| {
+                    if stores[target].1.swap_room() == 0 {
+                        return None;
+                    }
+                    victims[target].get(&key)?.last().map(|x| x.0)
+                }),
+            };
             if vs >= v * 0.5 {
                 continue; // hysteresis: replace only clearly colder residents
             }
@@ -1423,6 +1454,11 @@ impl<'m> GpuModel<'m> {
             let (g, s) = &mut stores[i];
             if !s.begin_swap(g, (vl, ve), (l, e), raw)? {
                 break;
+            }
+            // Include this swap in the next choice, even across different layers.
+            if let Some(scores) = &mut demand {
+                scores[vl][i] -= vs;
+                scores[l][i] += v;
             }
             flags.push((vl * ne + ve, true));
             if let Some(t) = tier {
