@@ -3394,6 +3394,11 @@ impl GpuModel<'_> {
         self.g.sync()
     }
 
+    pub(crate) fn supports_lookup(&self) -> bool {
+        self.worker.is_some() && self.lp.is_none() && !self.skip_experts
+            && self.pb.as_ref().is_some_and(|pb| pb.tmax >= crate::handoff::MAXT)
+    }
+
     /// Speculative verify: like `verify` (logits after each of up to 8 tokens), but rewindable: `keep(k)` afterwards
     /// keeps the first k tokens' effects and drops the rest without another forward pass.
     pub fn verify_spec(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {

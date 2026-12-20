@@ -3,6 +3,38 @@
 `--dspark DIR` turns on speculative decoding with the draft layers (`mtp.*`) of the official DeepSeek-V4.1-Flash
 checkpoint. It is **off unless given**.
 
+## Text proposals without draft weights
+
+On the NVIDIA server omit `--dspark` and set either or both flags.
+Both default to off. Combining text proposals with DSpark is an error.
+These modes require the GGUF expert worker, a prefill chunk of at least
+eight tokens and no loop. Image requests use ordinary decoding.
+
+* `DSX_PROMPT_LOOKUP=1` indexes the current prompt. The last five emitted
+  tokens must match. Among up to 32 recent occurrences it chooses the
+  longest matching suffix (up to 32 tokens), breaking ties by recency.
+* `DSX_SUFFIX_DECODING=1` indexes the prompt and extends the index online
+  with committed tokens. Among the 64 most recent occurrences of the final
+  four tokens it keeps the longest suffix matches (up to 32 tokens).
+  Matches shorter than seven tokens require at least two occurrences.
+  It proposes a prefix supported by at least two thirds of the matches.
+  Overlapping matches predict a repeated period.
+* With both flags, prompt lookup gets priority and suffix decoding fills
+  gaps. There is at most one verification per iteration.
+
+Each CPU index lasts one request. Proposals contain three to five tokens
+within the output and context limits. Missing matches use ordinary steps.
+No draft weights, draft hidden state or learned DSpark policy are needed.
+Verification still uses GPU scratch space for rollback.
+
+All sources pass deterministic candidates to the same target verifier.
+It samples against the target distribution, carries the residual token
+after a rejection and keeps only the emitted prefix. Batched and single
+token kernels may differ numerically. Sampling can also consume random
+draws in a different order. A fixed seed does not guarantee identical text.
+Use `RUST_LOG=info,dsx::server::real=debug` for per-source request totals including
+passes, offered tokens, kept tokens and elapsed verification time in ms.
+
 ## Download
 
 The T16 GGUF does not contain the draft layers. `dsx fetch-mtp DIR` fetches them from the official checkpoint:
