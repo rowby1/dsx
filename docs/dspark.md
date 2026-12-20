@@ -147,6 +147,20 @@ Request-local estimates reset even when the regular DSpark history is restored
 from `dspark-load-control.json`. This policy does not change routing or
 the acceptance test. Its priors may be unsuitable for other hosts.
 
+### Shared output head and fixed draft experts
+
+With an auxiliary draft GPU, `DSX_DSPARK_SHARE_HEAD=1` uses the main
+GPU's existing output projection via peer copies. The draft expert weights
+still have their own storage. On a single GPU the head is already shared.
+
+`DSX_DSPARK_FIXED=1` pins the initial roster selected by saved heat or,
+with no history, router bias. Set `DSX_DSPARK_SLOTS` to the desired count
+per draft layer (default 16). This disables draft expert swaps, heat
+writes and background reads of unused draft experts. It leaves target
+expert placement and verification policy unchanged. Do not combine fixed
+residency with `DSX_DSPARK_RECYCLE=1`. The latter implies sharing the
+head and lends the draft slots to the target between bursts.
+
 ### Sharing inactive draft memory on two GPUs
 
 `DSX_DSPARK_RECYCLE=1` is an opt-in experiment for the NVIDIA server.

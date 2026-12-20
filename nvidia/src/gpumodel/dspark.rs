@@ -33,6 +33,28 @@ pub(super) fn recycling() -> bool {
     std::env::var("DSX_DSPARK_RECYCLE").as_deref() == Ok("1")
 }
 
+pub(super) fn share_head() -> bool {
+    recycling() || std::env::var("DSX_DSPARK_SHARE_HEAD").as_deref() == Ok("1")
+}
+
+fn slot_count(value: Option<&str>, ne: usize) -> usize {
+    value.and_then(|s| s.parse().ok()).unwrap_or(16usize).clamp(1, ne)
+}
+
+fn slots(ne: usize) -> usize {
+    slot_count(std::env::var("DSX_DSPARK_SLOTS").ok().as_deref(), ne)
+}
+
+#[test]
+fn draft_slot_bounds() {
+    assert_eq!(slot_count(None, 128), 16);
+    assert_eq!(slot_count(Some("0"), 128), 1);
+    assert_eq!(slot_count(Some("4"), 128), 4);
+    assert_eq!(slot_count(Some("8"), 128), 8);
+    assert_eq!(slot_count(Some("16"), 8), 8);
+    assert_eq!(slot_count(Some("4.5"), 128), 16);
+}
+
 struct DLayer {
     attn_norm: Buf,
     ffn_norm: Buf,
@@ -155,7 +177,7 @@ impl Side {
             k.insert(n, g.kernel(n)?);
         }
         // the head: the main GPU's device bytes as they are (q8r repacked at upload), once, through the host
-        let head = if recycling() { None } else {
+        let head = if share_head() { None } else {
             let hb: Vec<u8> = gm.g.download(gm.head.buf.ptr, gm.head.buf.bytes)?;
             let hs = match gm.head.scale.as_ref() {
                 Some(s) => Some(g.upload(&gm.g.download::<u8>(s.ptr, s.bytes)?)?),
@@ -349,7 +371,8 @@ pub struct DsparkGpu {
     /// rows read on the host per drafted token; points into `_st`'s mapping, which must outlive it
     markov_embed: Mat,
     /// reads `_st`'s mapping: dropped (stopped and joined) before it
-    _prefault: Prefault,
+    _prefault: Option<Prefault>,
+    fixed: bool,
     _st: SafeTensors,
     markov_head: DMat,
     conf: Vec<f32>,
@@ -409,9 +432,9 @@ impl DsparkGpu {
     /// sets this much aside on the main GPU before it fills it with experts.
     pub fn estimate_bytes(dir: &Path) -> Result<usize> {
         let st = SafeTensors::open_prefix(dir, "mtp.")?;
-        let ne = 128.0f64;
-        let slots = if recycling() { 0.0 } else { std::env::var("DSX_DSPARK_SLOTS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0).clamp(1.0, ne) };
-        let w: usize = st.tensors.iter().map(|(k, t)| if k.contains(".ffn.experts.") { ((t.end - t.start) as f64 * (slots + 1.0) / ne) as usize } else { t.end - t.start }).sum();
+        let ne = 128;
+        let slots = if recycling() { 0.0 } else { slots(ne) as f64 };
+        let w: usize = st.tensors.iter().map(|(k, t)| if k.contains(".ffn.experts.") { ((t.end - t.start) as f64 * (slots + 1.0) / ne as f64) as usize } else { t.end - t.start }).sum();
         // F32 / BF16 vectors are uploaded as f32 (at most 2x), the Markov embedding again as a bf16 table
         let extra: usize = st.tensors.iter().filter(|(k, t)| t.dtype != "I8" && t.dtype != "F8_E4M3" && !k.contains("experts")).map(|(_, t)| t.end - t.start).sum();
         Ok(w + 2 * extra + (256 << 20))
@@ -446,7 +469,10 @@ impl DsparkGpu {
         let (d, hd, w) = (c.dim, c.head_dim, c.window);
         // resident draft experts per layer (DSX_DSPARK_SLOTS, default 16 of 128: on an RTX 3090 + CMP 170HX 16 measured
         // +1.5 % on prose and +2.3 % on code over 32, the freed memory holding main-model experts)
-        let nslots = std::env::var("DSX_DSPARK_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).clamp(1, ne);
+        anyhow::ensure!(ne > 0, "empty draft router");
+        let nslots = slots(ne);
+        let fixed = std::env::var("DSX_DSPARK_FIXED").as_deref() == Ok("1");
+        anyhow::ensure!(!(fixed && recycling()), "fixed draft experts cannot share T16 storage");
         let mut loan = if recycling() { Some(recycle::Loan::new(gm, g.ordinal)?) } else { None };
         let mut zero: Option<[DMat; 3]> = None;
         // the heat a previous run saved: its hottest experts start resident (else the router bias decides)
@@ -454,6 +480,7 @@ impl DsparkGpu {
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Vec<Vec<f64>>>(&b).ok())
             .filter(|h| h.len() == nl && h.iter().all(|r| r.len() == ne));
+        let saved_ranking = saved_heat.is_some();
         let mut layers = vec![];
         for l in 0..nl {
             let p = |s: &str| format!("mtp.{l}.{s}");
@@ -535,10 +562,10 @@ impl DsparkGpu {
         // bring every draft expert's bytes into the page cache in the background, so swapping one in never waits for
         // the disk
         // (a later `?` drops `prefault` before `st`: locals drop in reverse order, so the thread ends first)
-        let prefault = {
+        let prefault = (!fixed).then(|| {
             let spans: Vec<(usize, usize)> = layers.iter().flat_map(|l: &DLayer| l.host.iter().flat_map(|x| x.iter().flat_map(|m| [(m.bytes().as_ptr() as usize, m.bytes().len()), (m.scale_bytes().as_ptr() as usize, m.scale_bytes().len())]))).collect();
             Prefault::start(spans)
-        };
+        });
         let last = nl - 1;
         let markov_embed = mat(&format!("mtp.{last}.markov_head.embed.weight"))?;
         let rank = markov_embed.cols;
@@ -613,6 +640,7 @@ impl DsparkGpu {
             conf: v(&format!("mtp.{last}.confidence_head.proj.weight"))?,
             markov_embed,
             _prefault: prefault,
+            fixed,
             _st: st,
             b: bufs,
             block,
@@ -636,13 +664,15 @@ impl DsparkGpu {
             swaps: 0,
             drafts: 0,
             updates: 0,
-            heat_file: Self::heat_path(dir),
+            heat_file: if fixed { None } else { Self::heat_path(dir) },
             _zero: zero.context("no draft layers")?,
             side,
             ordinal,
             dir: dir.to_path_buf(),
         };
         anyhow::ensure!(ds.targets.len() == 3, "DSpark reads 3 target layers, config has {:?}", ds.targets);
+        eprintln!("dspark: shared_head={} fixed={fixed} layers={nl} slots={nslots} saved_heat={}",
+            ds.side.as_ref().is_some_and(|s| s.main_io.is_some()), saved_ranking);
         eprintln!("dspark: GPU{ordinal}, main head {:?} {}x{} (q8r {}, q6 {})", gm.head.ty, gm.head.rows, gm.head.cols, gm.head.q8r, gm.head.q6.is_some());
         Ok(DsparkGpu { bytes: free0.saturating_sub(free1), ..ds })
     }
@@ -1007,7 +1037,9 @@ impl DsparkGpu {
                 }
             }
         }
-        self.since_swap += 1;
+        if !self.fixed {
+            self.since_swap += 1;
+        }
         self.drafts += 1;
         Ok((out[1..].to_vec(), conf))
     }
@@ -1015,7 +1047,7 @@ impl DsparkGpu {
     /// Between passes (after a verify pass is kept, outside the draft's measured cost): every SWAP_EVERY drafts fold
     /// the expert pick counters into the heat and swap hotter experts in; now and then save the heat.
     pub fn maintain(&mut self, gm: &GpuModel) -> Result<()> {
-        if self.since_swap < SWAP_EVERY {
+        if self.fixed || self.since_swap < SWAP_EVERY {
             return Ok(());
         }
         self.since_swap = 0;
