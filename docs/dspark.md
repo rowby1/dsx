@@ -93,6 +93,16 @@ and leaves `dspark-control.json` alone. Length timings start fresh on every laun
 Longer verification can increase host expert traffic. Compare against both ordinary
 `--dspark` and plain decoding on your workload before enabling it.
 
+For a separate long-copy experiment, set `DSX_DSPARK_WINDOW=copy`.
+It waits for 12 previously seen trigrams in a row, then verifies a full
+block (minimum four available draft positions). It skips the confidence
+cut and uses the measured time including catch-up instead of alternating
+plain and speculative periods. If a losing pass accepts nothing or two
+successive passes lose, the next 64 decisions use plain decoding. This
+cooldown resets for each request. The usual long-term skip for unpaid
+drafting uses its own `dspark-copy-control.json`. The threshold is a
+heuristic, and a long match can still be expensive with host experts.
+
 ## Knobs for development
 
 | | |
