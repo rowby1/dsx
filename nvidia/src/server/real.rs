@@ -19,7 +19,12 @@
 //! anchors while a long input advances, save the prompt-boundary checkpoint, decode, and only append tokens that went
 //! through `gm.step` to the cached sequence.
 
+mod lookup;
+mod speculative;
+mod suffix;
+
 use std::path::PathBuf;
+use speculative::penalized;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -95,7 +100,8 @@ struct Real {
     multi: Option<SessionCache>,
     stats: GenStats,
     vision: Option<VisionWeights>,
-    /// DSpark drafts and their live control (None = plain decoding)
+    lookup: lookup::Sources,
+    /// Optional DSpark drafts and their live control
     spec: Option<(crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
 }
 
@@ -113,6 +119,11 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     // failure only turns it off)
     // (with session caching too: a state switch only invalidates the draft rings; drafts never affect what is decoded)
     let dspark_dir = args.dspark.as_deref();
+    let lookup = lookup::Sources {
+        prompt: std::env::var("DSX_PROMPT_LOOKUP").as_deref() == Ok("1"),
+        suffix: std::env::var("DSX_SUFFIX_DECODING").as_deref() == Ok("1"),
+    };
+    anyhow::ensure!(!lookup.enabled() || dspark_dir.is_none(), "choose either text proposals or --dspark");
     let dspark_need = match dspark_dir.map(crate::gpumodel::DsparkGpu::estimate_bytes) {
         Some(Ok(b)) => Some(b),
         Some(Err(e)) => {
@@ -136,6 +147,10 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     let pl = Placement { gpu0_gb: args.gpu0_gb, aux_gb: args.gpu1_gb, arena_gb: args.arena_gb, prefill_chunk: args.chunk, rank: args.rank.clone() };
     let vision = args.vision.as_deref().map(VisionWeights::load).transpose()?;
     let mut gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, dspark_need.unwrap_or(0))?;
+    if lookup.enabled() {
+        anyhow::ensure!(gm.supports_lookup(), "text proposals require GGUF handoff, chunk >= 8 and no loop");
+        tracing::info!(prompt = lookup.prompt, suffix = lookup.suffix, "text proposals enabled");
+    }
     let spec = match (dspark_need, dspark_dir) {
         (Some(_), Some(dir)) => match crate::gpumodel::DsparkGpu::load(&gm, dir, Some(gm.draft_gpu)) {
             Ok(dg) => {
@@ -197,7 +212,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     } else {
         None
     };
-    Ok(Box::new(Real { gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, spec }))
+    Ok(Box::new(Real { gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, lookup, spec }))
 }
 
 /// The image-aware prefix-cache key: every image span position carries the same token id, so key those positions by
@@ -324,7 +339,7 @@ impl Real {
         let mut sampler = Sampler::from_params(p);
         let mut hes = p.hesitation.clone();
         let mut cached_push = |t: u32, _pos: usize| self.cached.push(t);
-        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), &mut sampler, &mut hes, logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
+        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), self.lookup, &mut sampler, &mut hes, logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
         profile_steps += if profile { steps } else { 0 };
         self.stats = GenStats { prefill: Some(prefill), decode: Some(td.elapsed()), cached_prompt_tokens: decision.start };
         if let Some((busy0, picks0, split0)) = counters0 {
@@ -355,7 +370,7 @@ impl Real {
     fn generate_multi(&mut self, prompt: &[u32], p: &GenParams, cached: &mut dyn FnMut(usize), emit: &mut dyn FnMut(u32) -> bool) -> Result<Finish> {
         // Take the manager out so the GPU model and the cache can be borrowed independently.
         let mut cache = self.multi.take().expect("multi cache");
-        let r = multi_request(&mut self.gm, self.vision.as_ref(), &mut cache, self.spec.as_mut(), prompt, p, cached, emit);
+        let r = multi_request(&mut self.gm, self.vision.as_ref(), &mut cache, self.spec.as_mut(), self.lookup, prompt, p, cached, emit);
         if r.is_err() {
             // the device state and the active lineage's `cached` tokens may disagree after a failed prefill or rewind:
             // forget that lineage so the next request restores a parked session or prefills cold
@@ -623,6 +638,7 @@ fn multi_request(
     vision: Option<&VisionWeights>,
     cache: &mut SessionCache,
     mut spec: Option<&mut (crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
+    lookup: lookup::Sources,
     prompt: &[u32],
     p: &GenParams,
     cached: &mut dyn FnMut(usize),
@@ -992,7 +1008,7 @@ fn multi_request(
         }
     };
     let adapt0 = (gm.adapt_s, gm.adapt_scan_s, gm.adapt_runs, gm.adapt_swaps, gm.cpu_picks());
-    let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
+    let (fin, raw, generated) = decode_tokens(gm, spec, lookup, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
     if std::env::var_os("DSX_ADAPT_STATS").is_some() {
         let picks = gm.cpu_picks();
         let (all, cpu) = (picks.0.saturating_sub(adapt0.4.0), picks.1.saturating_sub(adapt0.4.1));
@@ -1141,13 +1157,14 @@ fn save_spec_state(dg: &crate::gpumodel::DsparkGpu, ctl: &crate::spec::SpecContr
     }
 }
 
-/// Decode up to `max_new` tokens from `logits`, speculatively with DSpark when `spec` is given and `spec_ok` (per token
-/// by SpecControl: 0 drafts = a plain step). `push(token, pos)` is called for every token that entered the model state.
+/// Decode with plain steps, DSpark or prompt lookup. Both deterministic sources
+/// use the same target sampling and rewind. Push only committed tokens.
 /// Returns how it finished, the raw logits after the last token, and how many tokens went through the model.
 #[allow(clippy::too_many_arguments)]
 fn decode_tokens(
     gm: &mut GpuModel<'static>,
     mut spec: Option<&mut (crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
+    lookup: lookup::Sources,
     sampler: &mut Sampler,
     hes: &mut Option<super::engine::Hesitation>,
     logits: Vec<f32>,
@@ -1160,179 +1177,148 @@ fn decode_tokens(
     if let Some((_, ctl)) = spec.as_deref_mut() {
         ctl.begin(prompt);
     }
+    let mut lookup = (lookup.enabled() && spec_ok).then(|| lookup::TextDraft::new(lookup, prompt));
     let mut fin = Finish::Length;
     let mut raw = logits;
     let mut steps = 0usize;
-        // DSpark: a token decided by speculative acceptance (a rejected draft's resample) replaces the next sample
-        let mut pending: Option<u32> = None;
-        let mut emitted = 0usize;
-        // end-to-end accounting for SpecControl::note_wall: tokens and wall time between loop turns
-        let mut wall: Option<(Instant, usize)> = None;
-        while emitted < max_new {
-            if let Some((_, ctl)) = spec.as_deref_mut() {
-                ctl.note_routes(|| gm.cpu_picks().1);
-                let now = Instant::now();
-                if let Some((t, e)) = wall {
-                    ctl.note_wall(emitted - e, (now - t).as_secs_f64() * 1e3);
-                }
-                wall = Some((now, emitted));
+    // A token decided by speculative acceptance (a rejected draft's resample) replaces the next sample
+    let mut pending: Option<u32> = None;
+    let mut emitted = 0usize;
+    // end-to-end accounting for SpecControl::note_wall: tokens and wall time between loop turns
+    let mut wall: Option<(Instant, usize)> = None;
+    while emitted < max_new {
+        if let Some((_, ctl)) = spec.as_deref_mut() {
+            ctl.note_routes(|| gm.cpu_picks().1);
+            let now = Instant::now();
+            if let Some((t, e)) = wall {
+                ctl.note_wall(emitted - e, (now - t).as_secs_f64() * 1e3);
             }
-            // raw model logits stay untouched; the hesitation penalty only mutates this token's sampling copy
-            let penalized = |raw: &Vec<f32>, hes: &Option<_>| -> Option<Vec<f32>> {
-                let h: &super::engine::Hesitation = hes.as_ref()?;
-                let mut sampling = raw.clone();
-                for &i in h.ids.iter() {
-                    if let Some(l) = sampling.get_mut(i as usize) {
-                        *l -= h.lambda;
+            wall = Some((now, emitted));
+        }
+        let tok = match pending.take() {
+            Some(t) => t,
+            None => match penalized(&raw, &*hes) {
+                Some(s) => sampler.sample(&s),
+                None => sampler.sample(&raw),
+            },
+        };
+        if hes.as_ref().is_some_and(|h| tok == h.close) {
+            *hes = None;
+        }
+        if !emit(tok) {
+            fin = Finish::Cancelled;
+            break;
+        }
+        emitted += 1;
+        if let Some((_, ctl)) = spec.as_deref_mut() {
+            ctl.note_token(tok);
+        }
+        if gm.pos + 1 >= gm.max_ctx() {
+            break;
+        }
+        // draft length by measured gain (0 = a plain step); room for the drafts within max_new and the context
+        let room = (max_new - emitted).min(gm.max_ctx().saturating_sub(gm.pos + 2)).min(crate::handoff::MAXT - 1);
+        let want = match spec.as_deref_mut() {
+            Some((_, ctl)) if gm.pos > 0 && spec_ok => ctl.choose(room),
+            _ => 0,
+        };
+        let drafted = match (want, spec.as_deref_mut()) {
+            (0, _) | (_, None) => None,
+            (_, Some((dg, ctl))) => {
+                // The window policy prices the whole round, including a backlog
+                // after a plain stretch. Preserve the original timer otherwise.
+                dg.activate(gm)?;
+                let start = ctl.price_catch_up().then(Instant::now);
+                if let Err(e) = dg.catch_up(&*gm, gm.pos - 1) {
+                    tracing::debug!(error = %e, "draft catch-up");
+                }
+                let td0 = start.unwrap_or_else(Instant::now);
+                match dg.draft(&*gm, gm.pos - 1, tok) {
+                    Ok((d, c)) => Some((d, c, td0.elapsed().as_secs_f64() * 1e3)),
+                    Err(e) => {
+                        // the rings do not cover this position (a restore without prefill): plain until observed
+                        tracing::debug!(error = %e, "no draft");
+                        None
                     }
                 }
-                Some(sampling)
+            }
+        };
+        // DSpark's confidence per position cuts drafts it would mostly lose. At least one is verified: a plain step
+        // right after a draft hung the decode on an RTX 3090 + CMP 170HX (R213, fresh controller state), so a draft
+        // is always followed by its verify pass as before
+        let drafted = drafted.map(|(d, c, dms)| {
+            let l = match spec.as_deref() {
+                Some((_, ctl)) => ctl.cut(&c, d.len().min(want)),
+                None => 0,
             };
-            let tok = match pending.take() {
-                Some(t) => t,
-                None => match penalized(&raw, &*hes) {
-                    Some(s) => sampler.sample(&s),
-                    None => sampler.sample(&raw),
-                },
-            };
-            if hes.as_ref().is_some_and(|h| tok == h.close) {
-                *hes = None;
-            }
-            if !emit(tok) {
-                fin = Finish::Cancelled;
-                break;
-            }
-            emitted += 1;
-            if let Some((_, ctl)) = spec.as_deref_mut() {
-                ctl.note_token(tok);
-            }
-            if gm.pos + 1 >= gm.max_ctx() {
-                break;
-            }
-            // draft length by measured gain (0 = a plain step); room for the drafts within max_new and the context
-            let room = (max_new - emitted).min(gm.max_ctx().saturating_sub(gm.pos + 2)).min(crate::handoff::MAXT - 1);
-            let want = match spec.as_deref_mut() {
-                Some((_, ctl)) if gm.pos > 0 && spec_ok => ctl.choose(room),
-                _ => 0,
-            };
-            let drafted = match (want, spec.as_deref_mut()) {
-                (0, _) | (_, None) => None,
-                (_, Some((dg, ctl))) => {
-                    // The window policy prices the whole round, including a backlog
-                    // after a plain stretch. Preserve the original timer otherwise.
-                    dg.activate(gm)?;
-                    let start = ctl.price_catch_up().then(Instant::now);
-                    if let Err(e) = dg.catch_up(&*gm, gm.pos - 1) {
-                        tracing::debug!(error = %e, "draft catch-up");
-                    }
-                    let td0 = start.unwrap_or_else(Instant::now);
-                    match dg.draft(&*gm, gm.pos - 1, tok) {
-                        Ok((d, c)) => Some((d, c, td0.elapsed().as_secs_f64() * 1e3)),
-                        Err(e) => {
-                            // the rings do not cover this position (a restore without prefill): plain until observed
-                            tracing::debug!(error = %e, "no draft");
-                            None
-                        }
-                    }
-                }
-            };
-            // DSpark's confidence per position cuts drafts it would mostly lose. At least one is verified: a plain step
-            // right after a draft hung the decode on an RTX 3090 + CMP 170HX (R213, fresh controller state), so a draft
-            // is always followed by its verify pass as before
-            let drafted = drafted.map(|(d, c, dms)| {
-                let l = match spec.as_deref() {
-                    Some((_, ctl)) => ctl.cut(&c, d.len().min(want)),
-                    None => 0,
-                };
-                let l = l.max(1).min(d.len().min(want));
-                (d, c, dms, l)
-            });
-            let Some((d, conf, dms, l)) = drafted else {
-                let ts = Instant::now();
-                raw = gm.step(tok)?;
-                if let Some((dg, ctl)) = spec.as_deref_mut() {
-                    ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
-                    if ctl.needs_top_prob() {
-                        ctl.note_conf(crate::spec::top_prob(&raw));
-                    }
-                    dg.observe(&*gm, gm.pos - 1)?;
-                    dg.idle(gm, false)?;
-                }
-                steps += 1;
-                push(tok, gm.pos);
-                continue;
-            };
-            let mut toks = vec![tok];
-            toks.extend_from_slice(&d[..l]);
-            let tv = Instant::now();
-            let p0 = gm.pos;
-            let pb = gm.pb.take().expect("prefill buffers");
-            let lv = gm.verify_spec(&pb, &toks);
-            gm.pb = Some(pb);
-            let lv = lv?;
-            // exact speculative sampling: each draft is accepted with its probability under this request's sampling,
-            // the first rejection resamples from the rest (greedy: argmax agreement)
-            let mut j = 0;
-            let mut hes_v = hes.clone();
-            while j < l {
-                let (ok, t) = match penalized(&lv[j], &hes_v) {
-                    Some(s) => sampler.accept_or_resample(&s, d[j]),
-                    None => sampler.accept_or_resample(&lv[j], d[j]),
-                };
-                if !ok {
-                    pending = Some(t);
-                    break;
-                }
-                if hes_v.as_ref().is_some_and(|h| d[j] == h.close) {
-                    hes_v = None;
-                }
-                j += 1;
-            }
-            // emit the accepted drafts before committing them: a stop (stop token, max_tokens, disconnect) inside the
-            // run keeps only what was emitted, so the KV cache, the cached tokens and the saved logits stay in step
-            let mut kept = j;
-            let mut stop = false;
-            for (k, &dt) in d[..j].iter().enumerate() {
-                if hes.as_ref().is_some_and(|h| dt == h.close) {
-                    *hes = None;
-                }
-                if !emit(dt) {
-                    fin = Finish::Cancelled;
-                    stop = true;
-                    kept = k;
-                    break;
-                }
-                emitted += 1;
-                if let Some((_, ctl)) = spec.as_deref_mut() {
-                    ctl.note_token(dt);
-                }
-            }
-            gm.keep(1 + kept)?;
+            let l = l.max(1).min(d.len().min(want));
+            (d, c, dms, l)
+        });
+        let text = lookup.as_mut().and_then(|index| {
+            index.observe(tok);
+            index.propose(room)
+        });
+        let proposal = text.as_ref().map(|(_, d)| d.as_slice())
+            .or_else(|| drafted.as_ref().map(|(d, _, _, len)| &d[..*len]));
+        let Some(d) = proposal else {
+            let ts = Instant::now();
+            raw = gm.step(tok)?;
             if let Some((dg, ctl)) = spec.as_deref_mut() {
-                dg.observe_span(&*gm, p0, 0, kept + 1)?;
+                ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
                 if ctl.needs_top_prob() {
-                    for v in &lv[..=kept] {
-                        ctl.note_conf(crate::spec::top_prob(v));
-                    }
+                    ctl.note_conf(crate::spec::top_prob(&raw));
                 }
-                ctl.note_pass(l, j, dms, tv.elapsed().as_secs_f64() * 1e3);
-                ctl.note_cut(&conf, l, j);
+                dg.observe(&*gm, gm.pos - 1)?;
+                dg.idle(gm, false)?;
             }
-            gm.after_pass(1 + kept)?;
-            if let Some((dg, _)) = spec.as_deref_mut() {
-                dg.maintain(&*gm)?;
-            }
-            steps += 1 + kept;
+            steps += 1;
             push(tok, gm.pos);
+            continue;
+        };
+        let tv = Instant::now();
+        let p0 = gm.pos;
+        let pass = speculative::verify(gm, tok, d, sampler, hes, emit)?;
+        let kept = pass.kept;
+        pending = pass.pending;
+        emitted += kept;
+        if let (Some(index), Some((source, _))) = (lookup.as_mut(), text.as_ref()) {
+            index.record(*source, d.len(), kept, tv.elapsed().as_secs_f64() * 1e3);
             for &dt in &d[..kept] {
-                push(dt, gm.pos);
-            }
-            // the logits after the last kept token
-            raw = lv[kept].clone();
-            if stop {
-                break;
+                index.observe(dt);
             }
         }
+        if let (Some((dg, ctl)), Some((_, conf, dms, l))) = (spec.as_deref_mut(), drafted.as_ref()) {
+            for &dt in &d[..kept] {
+                ctl.note_token(dt);
+            }
+            dg.observe_span(&*gm, p0, 0, kept + 1)?;
+            if ctl.needs_top_prob() {
+                for v in &pass.logits[..=kept] {
+                    ctl.note_conf(crate::spec::top_prob(v));
+                }
+            }
+            ctl.note_pass(*l, pass.accepted, *dms, tv.elapsed().as_secs_f64() * 1e3);
+            ctl.note_cut(conf, *l, pass.accepted);
+        }
+        gm.after_pass(1 + kept)?;
+        if let Some((dg, _)) = spec.as_deref_mut() {
+            dg.maintain(&*gm)?;
+        }
+        steps += 1 + kept;
+        push(tok, gm.pos);
+        for &dt in &d[..kept] {
+            push(dt, gm.pos);
+        }
+        // the logits after the last kept token
+        raw = pass.logits.into_iter().nth(kept).unwrap();
+        if pass.stopped {
+            fin = Finish::Cancelled;
+            break;
+        }
+    }
+    if let Some(index) = lookup {
+        index.report();
+    }
     if let Some((dg, _)) = spec.as_deref_mut() {
         dg.idle(gm, true)?;
     }
