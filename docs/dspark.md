@@ -283,3 +283,19 @@ The T16 paths also apply to other CPU batches that use the same kernels.
 - `DSX_VERIFY_BURST` allows twice the usual swap limit after accepting at least three rows, subject to available staging slots and the existing policy 4 cap.
 
 Compare with the same tier seed, cache state, and GPU residency budget. Check both a cold request and repeated requests. Changing placement can change floating-point results.
+
+### Single-token Q-B tensor parallelism
+
+Set `DSX_DECODE_Q_HEADS=24` to assign 24 of the 64 query heads to the auxiliary GPU.
+Unset it or use zero for the original path. The opt-in setting requires exactly one
+peer GPU, a passing bidirectional peer test, the fused 32768 × 1280 repacked
+Q8 query projection with `DSX_Q8_QB_ROTATE=1`, 512-wide heads, 64 rotary
+dimensions and no loop adapter. Unsupported configurations fail at startup.
+
+The auxiliary GPU keeps a copy of the assigned rows and scales (637.5 MiB
+across 40 layers at 24 heads). Allow an extra 256 MiB of free space at
+initialization. The main GPU keeps the full weights for prefill and verification.
+The auxiliary stream reads the normalized query input, computes whole heads
+including rotation and writes the tail of Q directly into peer memory. The
+main stream joins after KV and indexer work. This setting leaves prefill TP
+and speculative verification unchanged.

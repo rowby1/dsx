@@ -9,6 +9,7 @@ use crate::numerics::{round_bf16, silu};
 use anyhow::{Context, Result, bail};
 
 mod balance;
+mod decode_query;
 mod dspark;
 mod looped;
 mod prefill;
@@ -185,6 +186,7 @@ pub struct GpuModel<'m> {
     // Opt-in single-token kernels. Keep existing numerical paths by default.
     parallel_tail: bool,
     ob_post: bool,
+    decode_query: Option<decode_query::DecodeQuery>,
     qb_rotate: bool,
     shared_gu: bool,
     fast_host: Option<crate::gpu::HostBuf>,
@@ -665,6 +667,7 @@ impl<'m> GpuModel<'m> {
             ix_max: std::env::var("LC_MAX").as_deref() == Ok("1"),
             parallel_tail: std::env::var("DSX_INDEXER_PARALLEL_TAIL").is_ok_and(|v| v == "1"),
             ob_post: std::env::var("DSX_Q8_OB_POST").is_ok_and(|v| v == "1"),
+            decode_query: None,
             qb_rotate: std::env::var("DSX_Q8_QB_ROTATE").is_ok_and(|v| v == "1"),
             shared_gu: std::env::var("DSX_Q8_SHARED_GU").is_ok_and(|v| v == "1"),
             ix_mode: std::env::var("LC_SCORE").ok().and_then(|v|v.parse().ok()).unwrap_or(0usize).min(5),
@@ -1184,6 +1187,12 @@ impl<'m> GpuModel<'m> {
         }
         // the loop's extra visits go through the CPU worker's handoff (DSX_SYNC_MOE and HF checkpoints have none)
         anyhow::ensure!(gm.lp.is_none() || gm.worker.is_some(), "--loop needs the CPU expert worker (a GGUF export, DSX_SYNC_MOE unset)");
+        if let Ok(value) = std::env::var("DSX_DECODE_Q_HEADS") {
+            let heads = value.parse::<usize>()?;
+            if heads != 0 {
+                gm.decode_query = Some(decode_query::DecodeQuery::new(&gm, heads)?);
+            }
+        }
         Ok(gm)
     }
 
@@ -2242,13 +2251,22 @@ impl<'m> GpuModel<'m> {
         }
         // q_b's RoPE in the GEMV's epilogue (gemv_q8r1_rope) when q_b is the one-row-per-warp Q8_0 one
         let qb = &l.q_b;
+        let mut query_done = None;
         // off by default (DSX_QB_ROPE=1): on sm_86 its rotation differs from rope by 1 ulp in ~700 of 4096 values
         // (bench/qb_rope.cu on the 3090; exact on the 5090), and window 35's adapt-0 KL moved 0.160876 -> 0.170395
         if lora.is_none() && (self.qb_rope || self.qb_rotate && qb.rows==32768 && qb.cols==1280) && self.fuse3 && self.q8r1 && qb.ty == GType::Q8_0 && qb.q8r && !qb.act_fp8 && qb.rows >= 2048 && qb.rows % 4 == 0 && hd % 4 == 0 {
             let (wp, sp, _) = qb.ptrs(0);
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
             let (kernel,warps)=if self.qb_rotate && qb.rows==32768 && qb.cols==1280 { ("q8_qb_rotate_256",8) } else {("gemv_q8r1_rope",4)};
-            self.g.launch(self.k[kernel], ((qb.rows / warps) as u32, 1, 1), warps as u32*32, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(qb.rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
+            let local_rows = match self.decode_query.as_ref() {
+                Some(tp) => {
+                    let (rows, done) = tp.launch(self, li, compressed)?;
+                    query_done = Some(done);
+                    rows
+                }
+                None => qb.rows,
+            };
+            self.g.launch(self.k[kernel], ((local_rows / warps) as u32, 1, 1), warps as u32*32, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(local_rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
         } else {
             self.gemv(&l.q_b, self.qr.ptr, self.q.ptr)?;
             if let Some(lo) = &lora {
@@ -2316,6 +2334,9 @@ impl<'m> GpuModel<'m> {
             std::mem::swap(&mut self.g.stream, &mut self.g.par);
             self.g.record_par(self.attn_join)?;
             self.g.wait(self.attn_join, false)?;
+        }
+        if let Some(done) = query_done {
+            self.g.wait(done, false)?;
         }
         self.ev(li, 13)?;
         let l = &self.layers[li];
