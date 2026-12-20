@@ -1416,15 +1416,15 @@ impl<'m> GpuModel<'m> {
     /// Runs after the token's last launch and before its sync, while GPU0 still computes the last layer and the head:
     /// picks replacements and starts them (their copies wait for the token on the side stream); the victims' on_cpu flags
     /// go to `adapt_flags` for after the sync. Finished replacements are committed after the sync (`adapt_commit`).
-    fn adapt_step(&mut self) -> Result<()> {
+    fn adapt_step(&mut self, accepted: usize) -> Result<()> {
         let t0 = std::time::Instant::now();
-        let r = self.adapt_select();
+        let r = self.adapt_select(accepted);
         self.adapt_runs += 1;
         self.adapt_scan_s += t0.elapsed().as_secs_f64();
         r
     }
 
-    fn adapt_select(&mut self) -> Result<()> {
+    fn adapt_select(&mut self, accepted: usize) -> Result<()> {
         let ne = self.m.cfg.n_experts;
         let (Some(w), Some(arena)) = (self.worker.as_ref(), self.arena) else { return Ok(()) };
         // replacements in flight on any store, tiering's included
@@ -1434,8 +1434,15 @@ impl<'m> GpuModel<'m> {
         let flags = &mut self.adapt_flags;
         let mut stores: Vec<(&Gpu, &mut crate::experts::GpuExperts)> =
             self.exp0.as_mut().map(|s| (&self.g, s)).into_iter().chain(self.aux.iter_mut().filter(|a| a.adaptive).map(|a| (&a.g, &mut a.exp))).collect();
-        // at most `adapt` new replacements per token (the stages hold two tokens' worth)
-        let room: usize = stores.iter().map(|(_, s)| s.swap_room()).sum::<usize>().min(self.adapt);
+        // at most `adapt` new replacements per token (the stages hold two tokens' worth). A successful batch gets
+        // only one scan: with DSX_VERIFY_BURST=1 let it fill idle stages on both stores without allocating more VRAM.
+        static BURST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let limit = if accepted >= 3 && *BURST.get_or_init(|| std::env::var("DSX_VERIFY_BURST").as_deref() == Ok("1")) {
+            self.adapt.saturating_mul(2)
+        } else {
+            self.adapt
+        };
+        let room = stores.iter().map(|(_, s)| s.swap_room()).sum::<usize>().min(limit);
         if room == 0 {
             return Ok(());
         }
@@ -2637,7 +2644,7 @@ impl<'m> GpuModel<'m> {
         if self.adapt > 0 || self.tier_swap {
             self.adapt_commit()?;
             if self.adapt > 0 {
-                self.adapt_step()?;
+                self.adapt_step(k)?;
             }
         }
         if self.tier_swap && self.tier_tokens % crate::tier::WORK_MOVE_EVERY < k as u64 {
@@ -2664,7 +2671,7 @@ impl<'m> GpuModel<'m> {
         let r = self.step_inner(token).and_then(|()| {
             let t = std::time::Instant::now();
             if self.adapt > 0 && early {
-                self.adapt_step()?;
+                self.adapt_step(1)?;
             }
             self.adapt_s += t.elapsed().as_secs_f64();
             let l = self.g.download::<f32>(self.logits.ptr, self.m.cfg.vocab)?;
@@ -2672,7 +2679,7 @@ impl<'m> GpuModel<'m> {
             if self.adapt > 0 || self.tier_swap {
                 self.adapt_commit()?;
                 if self.adapt > 0 && !early {
-                    self.adapt_step()?;
+                    self.adapt_step(1)?;
                 }
             }
             if self.tier_swap && self.tier_tokens % crate::tier::WORK_MOVE_EVERY == 0 {

@@ -270,3 +270,16 @@ Keep `DSX_VERIFY_FUSE` unset for the baseline, then enable one choice at a time 
 Check the number of actual verification passes. A workload with no proposals exercises none of the verifier-specific kernels.
 Compare equal-width passes from the same model state and also measure end-to-end decoding with adaptive placement.
 A shorter projection can leave more time waiting on CPU experts.
+
+### CPU expert experiments on NVIDIA
+
+All five flags default to off. Set individual flags to `1` before startup.
+The T16 paths also apply to other CPU batches that use the same kernels.
+
+- `DSX_T16_BATCH` specializes the 128-point Hadamard transform and peak reduction for multiple tokens.
+- `DSX_T16_REUSE` uses compact weight views when two to four tokens share an expert in the two-half integer kernel. The existing grouped kernel already shares decoded weights.
+- `DSX_VERIFY_OVERLAP` publishes completed uploads before multi-token verification. Unfinished promotions stay on CPU for this pass.
+- `DSX_VERIFY_PLACE` gives repeated expert selections within a batch 0.25 credit after the first selection. This changes future adaptive placement.
+- `DSX_VERIFY_BURST` allows twice the usual swap limit after accepting at least three rows, subject to available staging slots and the existing policy 4 cap.
+
+Compare with the same tier seed, cache state, and GPU residency budget. Check both a cold request and repeated requests. Changing placement can change floating-point results.

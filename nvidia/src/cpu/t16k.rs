@@ -62,15 +62,62 @@ fn h(b: &[u8], i: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])).to_f32()
 }
 
+/// Expose fixed strides to the vectorizer without reassociating any butterfly.
+#[inline]
+fn had128(y: &mut [f32]) {
+    #[inline(always)]
+    fn stage<const H: usize>(y: &mut [f32]) {
+        for block in y.chunks_exact_mut(2 * H) {
+            let (lo, hi) = block.split_at_mut(H);
+            for (a, b) in lo.iter_mut().zip(hi) {
+                (*a, *b) = (*a + *b, *a - *b);
+            }
+        }
+    }
+    let y = &mut y[..128];
+    stage::<1>(y);
+    stage::<2>(y);
+    stage::<4>(y);
+    stage::<8>(y);
+    stage::<16>(y);
+    stage::<32>(y);
+    stage::<64>(y);
+    for x in y {
+        *x *= 1.0 / 128f32.sqrt();
+    }
+}
+
+pub(super) fn batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_T16_BATCH").as_deref() == Ok("1"))
+}
+
 /// one 256-input group of `prep`: x * suh, Hadamard per 128, int8 (round half to even, d = amax / 127)
 pub fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
+    prepare(x, suh, gr, a, false)
+}
+
+pub(super) fn prepare(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, batch: bool) {
     let mut v = [0f32; 256];
     for (i, vi) in v.iter_mut().enumerate() {
         *vi = x[256 * gr + i] * h(suh, 256 * gr + i);
     }
-    fwht_blocks(&mut v);
-    let m = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let m = if batch {
+        had128(&mut v);
+        had128(&mut v[128..]);
+        let mut peak = [0f32; 8];
+        for group in v.chunks_exact(8) {
+            for i in 0..8 {
+                peak[i] = peak[i].max(group[i].abs());
+            }
+        }
+        peak.into_iter().fold(0f32, f32::max)
+    } else {
+        fwht_blocks(&mut v);
+        v.iter().fold(0f32, |m, x| m.max(x.abs()))
+    };
     let id = if m > 0.0 { 127.0 / m } else { 0.0 };
+    let use_mul1 = mul1();
     let mut sum = 0i32;
     for i in (0..256).step_by(2) {
         let (q0, q1) = ((v[i] * id).round_ties_even() as i32, (v[i + 1] * id).round_ties_even() as i32);
@@ -79,7 +126,7 @@ pub fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
         a.x4[128 * gr + i / 2] = (b0 | b0 << 8 | b1 << 16 | b1 << 24) as i32;
         // vpmaddwd operand: signed i16 pair [q_i, q_i+1]
         a.x8[128 * gr + i / 2] = (q0 as i16 as u16 as u32 | ((q1 as i16 as u16 as u32) << 16)) as i32;
-        if mul1() {
+        if use_mul1 {
             // sized by the caller (groups of one Act are prepped by several threads at once)
             a.x1[256 * gr + i] = (b0 * 0x0101_0101) as i32;
             a.x1[256 * gr + i + 1] = (b1 * 0x0101_0101) as i32;
@@ -108,7 +155,15 @@ pub fn prep(x: &[f32], suh: &[u8], k: usize, a: &mut Act) {
 
 /// y (n raw outputs, the slice of `nb0 * 16 ..`) -> had128(y) * svh, in place, for one 128-block at `o`
 pub fn post_block(y: &mut [f32], svh: &[u8], o: usize) {
-    fwht_blocks(&mut y[..128]);
+    finish(y, svh, o, false)
+}
+
+pub(super) fn finish(y: &mut [f32], svh: &[u8], o: usize, batch: bool) {
+    if batch {
+        had128(y);
+    } else {
+        fwht_blocks(&mut y[..128]);
+    }
     for (i, v) in y[..128].iter_mut().enumerate() {
         *v *= h(svh, o + i);
     }
@@ -314,14 +369,21 @@ macro_rules! tile {
     }};
 }
 
-macro_rules! tile_four {
-    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+macro_rules! views_four {
+    ($t:ident) => {{
         // 16 columns of four bytes each. Reuse the previous column for the high view.
         let rev = _mm256_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12,3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
         let l0 = _mm256_shuffle_epi8(_mm256_loadu_si256($t.cast()),rev);
         let l1 = _mm256_shuffle_epi8(_mm256_loadu_si256($t.add(32).cast()),rev);
         let h0 = _mm256_alignr_epi8::<12>(l0,_mm256_permute2x128_si256::<0x21>(l1,l0));
         let h1 = _mm256_alignr_epi8::<12>(l1,_mm256_permute2x128_si256::<0x21>(l0,l1));
+        (l0, l1, h0, h1)
+    }};
+}
+
+macro_rules! tile_four {
+    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+        let (l0, l1, h0, h1) = views_four!($t);
         $(
             let xq = _mm256_set1_epi32(*$x.get_unchecked(8 * $kb + $q));
             let w0 = _mm256_blend_epi16::<0b1010_1010>(sh!(l0, h0, $ka $($oa)?), sh!(l0, h0, $kb2 $($ob)?));
@@ -332,8 +394,8 @@ macro_rules! tile_four {
     }};
 }
 
-macro_rules! tile_five {
-    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+macro_rules! views_five {
+    ($t:ident) => {{
         // Four columns at a five-byte stride. Wrap the first high window within
         // the tile and clamp the final loads so no read crosses byte 79.
         let half = |start: i32| {
@@ -347,6 +409,13 @@ macro_rules! tile_five {
         let l1 = _mm256_set_m128i(half(61), half(41));
         let h0 = _mm256_set_m128i(half(17), half(-3));
         let h1 = _mm256_set_m128i(half(57), half(37));
+        (l0, l1, h0, h1)
+    }};
+}
+
+macro_rules! tile_five {
+    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+        let (l0, l1, h0, h1) = views_five!($t);
         $(
             let xq = _mm256_set1_epi32(*$x.get_unchecked(8 * $kb + $q));
             let w0 = _mm256_blend_epi16::<0b1010_1010>(sh!(l0, h0, $ka $($oa)?), sh!(l0, h0, $kb2 $($ob)?));
@@ -357,8 +426,8 @@ macro_rules! tile_five {
     }};
 }
 
-macro_rules! tile_k15 {
-    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+macro_rules! views_k15 {
+    ($t:ident) => {{
         // K2=3: four adjacent columns occupy twelve bytes. All loads stay inside the 48-byte tile.
         let mask = _mm_setr_epi8(3, 2, 1, 0, 6, 5, 4, 3, 9, 8, 7, 6, 12, 11, 10, 9);
         let last_mask = _mm_setr_epi8(6, 5, 4, 3, 9, 8, 7, 6, 12, 11, 10, 9, 15, 14, 13, 12);
@@ -370,6 +439,13 @@ macro_rules! tile_k15 {
         // A high view needs at most its seven low bits; the previous low view supplies its low 24 bits.
         let h0 = _mm256_srli_epi32::<8>(_mm256_alignr_epi8::<12>(l0, _mm256_permute2x128_si256::<0x21>(l1, l0)));
         let h1 = _mm256_srli_epi32::<8>(_mm256_alignr_epi8::<12>(l1, _mm256_permute2x128_si256::<0x21>(l0, l1)));
+        (l0, l1, h0, h1)
+    }};
+}
+
+macro_rules! tile_k15 {
+    ($t:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+        let (l0, l1, h0, h1) = views_k15!($t);
         $(
             let xq = _mm256_set1_epi32(*$x.get_unchecked(8 * $kb + $q));
             let w0 = _mm256_blend_epi16::<0b1010_1010>(sh!(l0, h0, $ka $($oa)?), sh!(l0, h0, $kb2 $($ob)?));
@@ -399,11 +475,13 @@ macro_rules! tile_n {
 
 // tile_n for N <= 4: both halves per tile, 2N accumulator chains (vpdpbusd's latency, 5 clocks, would bound fewer)
 macro_rules! tile_n2 {
-    ($t:ident, $p:ident, $msk:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
-        let l0 = view($t, $p, &$msk, 0);
-        let l1 = view($t, $p, &$msk, 1);
-        let h0 = view($t, $p, &$msk, 2);
-        let h1 = view($t, $p, &$msk, 3);
+    ($compact:ident, $views:ident, $t:ident, $p:ident, $msk:ident, $x:ident, $kb:ident, $a0:ident, $a1:ident, $mul:ident; $($q:literal: ($ka:ident $($oa:literal)?, $kb2:ident $($ob:literal)?)),*) => {{
+        let (l0, l1, h0, h1) = if $compact {
+            $views!($t)
+        } else {
+            (view($t, $p, &$msk, 0), view($t, $p, &$msk, 1),
+             view($t, $p, &$msk, 2), view($t, $p, &$msk, 3))
+        };
         $(
             let p0 = _mm256_mullo_epi16(_mm256_blend_epi16::<0b1010_1010>(sh!(l0, h0, $ka $($oa)?), sh!(l0, h0, $kb2 $($ob)?)), $mul);
             let p1 = _mm256_mullo_epi16(_mm256_blend_epi16::<0b1010_1010>(sh!(l1, h1, $ka $($oa)?), sh!(l1, h1, $kb2 $($ob)?)), $mul);
@@ -684,6 +762,9 @@ macro_rules! t16_kernels {
             #[allow(clippy::too_many_arguments)]
             unsafe fn gemv_n<const N: usize, const BOTH: bool>(m: &[u8], k2: usize, k: usize, acts: &[&Act], nb0: usize, nb1: usize, outs: &mut [&mut [f32]], g0: usize, g1: usize) {
                 unsafe {
+                    // Use compact views only for the two-half path (2–4 tokens).
+                    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let compact = BOTH && *REUSE.get_or_init(|| std::env::var("DSX_T16_REUSE").as_deref() == Ok("1"));
                     let p = &plans()[k2 - 3];
                     let mut msk = [[[_mm_setzero_si128(); 2]; 2]; 4];
                     for v in 0..4 {
@@ -711,9 +792,9 @@ macro_rules! t16_kernels {
                                 for kb in 16 * gr..16 * gr + 16 {
                                     let t = col.add(kb * tb);
                                     match k2 {
-                                        3 => tile_n2!(t, p, msk, x, kb, a0, a1, mul; 0: (lo 23, lo 5), 1: (lo 20, lo 2), 2: (lo 17, left 1), 3: (lo 14, left 4), 4: (lo 11, left 7), 5: (lo 8, left 10), 6: (lo 5, left 13), 7: (lo 2, left 16)),
-                                        4 => tile_n2!(t, p, msk, x, kb, a0, a1, mul; 0: (lo 30, lo 12), 1: (lo 26, lo 8), 2: (lo 22, lo 4), 3: (lo 18, zero), 4: (lo 14, left 4), 5: (lo 10, left 8), 6: (lo 6, left 12), 7: (lo 2, left 16)),
-                                        _ => tile_n2!(t, p, msk, x, kb, a0, a1, mul; 0: (hi 6, lo 19), 1: (hi 1, lo 14), 2: (lo 28, lo 9), 3: (lo 23, lo 4), 4: (lo 18, left 1), 5: (lo 13, left 6), 6: (lo 8, left 11), 7: (lo 3, left 16)),
+                                        3 => tile_n2!(compact, views_k15, t, p, msk, x, kb, a0, a1, mul; 0: (lo 23, lo 5), 1: (lo 20, lo 2), 2: (lo 17, left 1), 3: (lo 14, left 4), 4: (lo 11, left 7), 5: (lo 8, left 10), 6: (lo 5, left 13), 7: (lo 2, left 16)),
+                                        4 => tile_n2!(compact, views_four, t, p, msk, x, kb, a0, a1, mul; 0: (lo 30, lo 12), 1: (lo 26, lo 8), 2: (lo 22, lo 4), 3: (lo 18, zero), 4: (lo 14, left 4), 5: (lo 10, left 8), 6: (lo 6, left 12), 7: (lo 2, left 16)),
+                                        _ => tile_n2!(compact, views_five, t, p, msk, x, kb, a0, a1, mul; 0: (hi 6, lo 19), 1: (hi 1, lo 14), 2: (lo 28, lo 9), 3: (lo 23, lo 4), 4: (lo 18, left 1), 5: (lo 13, left 6), 6: (lo 8, left 11), 7: (lo 3, left 16)),
                                     }
                                 }
                             } else {
@@ -904,6 +985,28 @@ mod tests {
         *s ^= *s >> 7;
         *s ^= *s << 17;
         *s
+    }
+
+    #[test]
+    fn batch_preparation_and_finish_are_exact() {
+        let mut seed = 91u64;
+        let scales = (0..512).flat_map(|_| f16::from_f32((rng(&mut seed) as i32) as f32 * 1e-9).to_bits().to_le_bytes()).collect::<Vec<_>>();
+        for gain in [0., 0.03125, 1., 20.] {
+            let mut x = (0..512).map(|_| (rng(&mut seed) as i32) as f32 * 1e-9 * gain).collect::<Vec<_>>();
+            let mut a = Act::default();
+            prep(&x, &scales, 512, &mut a);
+            let mut b = a.clone();
+            b.x4.fill(-1);
+            b.x8.fill(-1);
+            for gr in 0..2 {
+                prepare(&x, &scales, gr, &mut b, true);
+            }
+            assert_eq!((&a.x4, &a.x8, &a.d, &a.s), (&b.x4, &b.x8, &b.d, &b.s));
+            let mut y = x.clone();
+            post_block(&mut x, &scales, 128);
+            finish(&mut y, &scales, 128, true);
+            assert!(x.iter().zip(y).all(|(a,b)| a.to_bits()==b.to_bits()));
+        }
     }
 
     /// gemv_multi for 1..=17 tokens (chunks of 8 and every remainder) equals gemv per token bit for bit, on every K, also
