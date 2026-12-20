@@ -251,5 +251,22 @@ The per-pass controller does not price these transitions.
 | `DSX_DSPARK_DEBUG=1` | norms at fixed points on GPU and in the CPU reference (`core/src/dspark.rs`) for parity checks |
 | `DSX_MAIN_GPU=N` | main GPU instead of the measured pick |
 | `DSX_Q8R4=1` / `0` | multi-token Q8_0 GEMVs (verify passes, drafts) on `gemv_q8r4`: on with `--dspark`, off without it (main's numerics for prefill chunks) |
+| `DSX_VERIFY_FUSE` | experimental NVIDIA multi-token kernels, off by default. Choose a comma-separated subset of `t16,shared,qb,ob,route,fixed` or `all`. Restart between runs. |
 | `DSX_NOFMA=1,2` / `auto` | GPU ordinals that load the kernel image built without fused multiply-add, or `auto` for a timing pick per GPU at startup. Off by default; needs a build with `--features cuda,nofma` (a second nvcc pass). A CMP 170HX throttles FFMA and decodes faster without it |
 | `dsx spec-draft`, `dsx bench-gemv` | offline acceptance and GEMV measurements |
+
+### Measuring the verifier
+
+Use the same draft source, sampling parameters, GPU expert budgets, initial tier state and QE settings for every run.
+For a suffix-only baseline, set `DSX_SUFFIX_DECODING=1 DSX_SPEC_ROUTE=1 DSX_Q8R4=1` and omit `--dspark`.
+Keep `DSX_VERIFY_FUSE` unset for the baseline, then enable one choice at a time before combining them.
+
+- `fixed` specializes the R4 kernel for the actual verification width (2–8). It preserves input and output strides.
+- `qb` folds RoPE into the 32768×1280 query projection. `ob` applies the HC residual inside the 5120×8192 output projection. `shared` combines the two 5120-column shared expert projections with SwiGLU.
+  These three paths require repacked Q8 weights, compatible shapes and no active LoRA. All four Q8 switches require R4 to be enabled. With `fixed`, the fused projections use the same width specialization as the generic GEMV.
+- `route` runs one warp per token, then publishes a single handoff for the batch. The single-token path is unchanged.
+- `t16` extends `QE_GU=1` to batched T16 decode launches on SM80+ with the current GEMV path. This also affects short resident prefill batches if the separate `DSX_PRE_DEV_NT` experiment is enabled.
+
+Check the number of actual verification passes. A workload with no proposals exercises none of the verifier-specific kernels.
+Compare equal-width passes from the same model state and also measure end-to-end decoding with adaptive placement.
+A shorter projection can leave more time waiting on CPU experts.
