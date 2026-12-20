@@ -142,7 +142,10 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
                 gm.capture_hidden(&dg.targets.clone())?;
                 tracing::info!(event = "dspark", gpu = dg.ordinal, gb = dg.bytes as f64 / 1e9, reserved_gb = need_gb, block = dg.block, "speculative decoding on (per token by measured gain)");
                 let mut ctl = crate::spec::SpecControl::new(dg.block);
-                if dspark_windows() {
+                if dspark_windows() == "copy" {
+                    ctl.enable_copy_probes();
+                    tracing::info!("DSpark sustained copy probes enabled");
+                } else if dspark_windows() == "1" {
                     ctl.enable_windows();
                     tracing::info!("DSpark adaptive verification windows enabled");
                 }
@@ -1101,13 +1104,17 @@ fn multi_request(
     Ok((fin, stats))
 }
 
-fn dspark_windows() -> bool {
-    std::env::var("DSX_DSPARK_WINDOW").is_ok_and(|s| s == "1")
+fn dspark_windows() -> String {
+    std::env::var("DSX_DSPARK_WINDOW").unwrap_or_default()
 }
 
 /// Keep the experimental controller's history separate from normal operation.
 fn spec_state_path(dir: &std::path::Path) -> std::path::PathBuf {
-    let file = if dspark_windows() { "dspark-window-control.json" } else { "dspark-control.json" };
+    let file = match dspark_windows().as_str() {
+        "copy" => "dspark-copy-control.json",
+        "1" => "dspark-window-control.json",
+        _ => "dspark-control.json",
+    };
     std::env::var_os("DSX_STATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| dir.to_path_buf()).join(file)
 }
 

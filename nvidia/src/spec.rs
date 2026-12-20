@@ -22,6 +22,36 @@ pub fn lookup(ctx: &[u32], k: usize) -> Vec<u32> {
 }
 
 
+/// A separate experiment for sustained repetition. Consecutive passes
+/// amortize the first ring catch-up. Recheck after the routing mix changes.
+#[derive(Clone, Debug, Default)]
+struct CopyProbe {
+    cooldown: usize,
+    losses: usize,
+}
+
+impl CopyProbe {
+    fn choose(&mut self, repeated: usize, room: usize) -> usize {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return 0;
+        }
+        if repeated >= 12 && room >= 4 { room } else { 0 }
+    }
+
+    fn observe(&mut self, accepted: usize, cost: f64, plain: f64) {
+        if cost < (accepted + 1) as f64 * plain {
+            self.losses = 0;
+        } else {
+            self.losses += 1;
+            if accepted == 0 || self.losses >= 2 {
+                self.cooldown = 64;
+                self.losses = 0;
+            }
+        }
+    }
+}
+
 /// Live control of speculative decoding, the same on any hardware: it measures what a plain step, a draft and a
 /// verify pass of T tokens cost here, and how often each draft position hits, and before every token picks the draft
 /// length with the most tokens per millisecond (0 = decode plainly). While plain decoding wins it drafts again (a
@@ -48,6 +78,7 @@ pub struct SpecControl {
     // Optional full-block selection. Count each size separately so one slow
     // first pass cannot determine the price of all longer windows.
     window_samples: Option<Vec<u8>>,
+    copy_probe: Option<CopyProbe>,
     passes: usize,
     /// tokens decoded since a pass last paid (learned across requests and restarts, see `Learned`)
     pub since_paid: u64,
@@ -139,6 +170,7 @@ impl SpecControl {
             conf_paid: 1.0,
             measured: vec![false; max + 2],
             window_samples: None,
+            copy_probe: None,
             passes: 0,
             since_paid: 0,
             on: true,
@@ -163,6 +195,9 @@ impl SpecControl {
 
     /// A request starts: its prompt's trigrams are what the answer may copy
     pub fn begin(&mut self, prompt: &[u32]) {
+        if let Some(probe) = &mut self.copy_probe {
+            *probe = CopyProbe::default();
+        }
         self.seen3.clear();
         for w in prompt.windows(3) {
             self.seen3.insert(Self::tri(w[0], w[1], w[2]));
@@ -201,7 +236,7 @@ impl SpecControl {
     /// ms per token is folded in and the next window's mode chosen: an unmeasured mode first, then the faster one, the
     /// slower once every RECHECK_EVERY windows.
     pub fn note_wall(&mut self, n: usize, ms: f64) {
-        if n == 0 || !(ms > 0.0) || !self.turn_copying {
+        if self.copy_probe.is_some() || n == 0 || !(ms > 0.0) || !self.turn_copying {
             return;
         }
         self.win_tok += n;
@@ -300,7 +335,11 @@ impl SpecControl {
     }
 
     pub fn price_catch_up(&self) -> bool {
-        self.window_samples.is_some()
+        self.window_samples.is_some() || self.copy_probe.is_some()
+    }
+
+    pub fn enable_copy_probes(&mut self) {
+        self.copy_probe = Some(CopyProbe::default());
     }
 
     /// Opt in to selecting the prefix after seeing the whole confidence vector.
@@ -330,6 +369,10 @@ impl SpecControl {
     /// draft length for the next token (0 = plain), at most `room`
     pub fn choose(&mut self, room: usize) -> usize {
         // drafts only while the answer copies (no probes either: on new text they cost more than they find)
+        if let Some(probe) = &mut self.copy_probe {
+            self.turn_copying = self.copy_run >= 12;
+            return probe.choose(self.copy_run, room.min(self.max));
+        }
         self.turn_copying = self.copying();
         if !self.turn_copying {
             self.probing = false;
@@ -397,6 +440,9 @@ impl SpecControl {
     /// tokens per verify ms (the draft itself is already spent; 0 = a plain step). Cuts drafts that would mostly be
     /// rejected, so a pass verifies fewer wasted tokens.
     pub fn cut(&self, conf: &[f32], l: usize) -> usize {
+        if self.copy_probe.is_some() {
+            return l.min(self.max);
+        }
         // DSX_DSPARK_CUT=0: verify every chosen draft (for A/B comparisons)
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var("DSX_DSPARK_CUT").is_ok_and(|v| v == "0")) {
@@ -452,6 +498,9 @@ impl SpecControl {
 
     /// a pass drafted `l` (taking `draft_ms`), verified them in `verify_ms`, accepted `j`
     pub fn note_pass(&mut self, l: usize, j: usize, draft_ms: f64, verify_ms: f64) {
+        if let Some(probe) = &mut self.copy_probe {
+            probe.observe(j, draft_ms + verify_ms, self.step_ms);
+        }
         if let Some(samples) = &mut self.window_samples {
             samples[l] = samples[l].saturating_add(1);
         }
@@ -503,6 +552,31 @@ pub fn top_prob(logits: &[f32]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_probes_respect_bounds_losses_and_request_reset() {
+        let mut c = super::SpecControl::new(5);
+        c.enable_copy_probes();
+        c.copy_run = 11;
+        assert_eq!(c.choose(5), 0);
+        c.copy_run = 12;
+        assert_eq!(c.choose(3), 0);
+        assert_eq!(c.choose(7), 5);
+        assert_eq!(c.cut(&[-5.0; 5], 4), 4);
+        c.note_pass(5, 5, 10.0, 170.0);
+        assert_eq!(c.choose(4), 4);
+        c.note_pass(4, 4, 10.0, 170.0);
+        for _ in 0..64 {
+            assert_eq!(c.choose(5), 0);
+        }
+        assert_eq!(c.choose(5), 5);
+        c.note_pass(5, 0, 10.0, 70.0);
+        assert_eq!(c.choose(5), 0);
+        c.begin(&[]);
+        assert_eq!(c.choose(5), 0);
+        c.copy_run = 12;
+        assert_eq!(c.choose(5), 5);
+    }
+
     #[test]
     fn windows_probe_reliable_prefixes_only_and_respect_room() {
         let mut c = super::SpecControl::new(5);
