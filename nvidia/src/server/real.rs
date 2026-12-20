@@ -142,6 +142,10 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
                 gm.capture_hidden(&dg.targets.clone())?;
                 tracing::info!(event = "dspark", gpu = dg.ordinal, gb = dg.bytes as f64 / 1e9, reserved_gb = need_gb, block = dg.block, "speculative decoding on (per token by measured gain)");
                 let mut ctl = crate::spec::SpecControl::new(dg.block);
+                if dspark_windows() {
+                    ctl.enable_windows();
+                    tracing::info!("DSpark adaptive verification windows enabled");
+                }
                 if let Some(l) = &learned {
                     ctl.resume(l);
                     // back from a skip: measure afresh
@@ -1097,9 +1101,14 @@ fn multi_request(
     Ok((fin, stats))
 }
 
-/// DSX_STATE_DIR (or the checkpoint directory) / dspark-control.json
+fn dspark_windows() -> bool {
+    std::env::var("DSX_DSPARK_WINDOW").is_ok_and(|s| s == "1")
+}
+
+/// Keep the experimental controller's history separate from normal operation.
 fn spec_state_path(dir: &std::path::Path) -> std::path::PathBuf {
-    std::env::var_os("DSX_STATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| dir.to_path_buf()).join("dspark-control.json")
+    let file = if dspark_windows() { "dspark-window-control.json" } else { "dspark-control.json" };
+    std::env::var_os("DSX_STATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| dir.to_path_buf()).join(file)
 }
 
 /// Keep what the controller learned; after UNPAID_SKIP_TOKENS without a paying pass, the next start skips DSpark
@@ -1194,13 +1203,14 @@ fn decode_tokens(
             };
             let drafted = match (want, spec.as_deref_mut()) {
                 (0, _) | (_, None) => None,
-                (_, Some((dg, _))) => {
-                    // the rings' backlog since the last draft (after a plain stretch up to a window of rows) is not
-                    // per-draft cost: outside the draft timing
+                (_, Some((dg, ctl))) => {
+                    // The window policy prices the whole round, including a backlog
+                    // after a plain stretch. Preserve the original timer otherwise.
+                    let start = ctl.price_catch_up().then(Instant::now);
                     if let Err(e) = dg.catch_up(&*gm, gm.pos - 1) {
                         tracing::debug!(error = %e, "draft catch-up");
                     }
-                    let td0 = Instant::now();
+                    let td0 = start.unwrap_or_else(Instant::now);
                     match dg.draft(&*gm, gm.pos - 1, tok) {
                         Ok((d, c)) => Some((d, c, td0.elapsed().as_secs_f64() * 1e3)),
                         Err(e) => {

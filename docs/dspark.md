@@ -76,6 +76,23 @@ Later changes, each A/B/A/B on the same machine against the step before (25 warm
 Nothing changes: no draft memory is set aside, multi-token GEMVs (prefill chunks) keep their kernels, and every GPU
 loads the kernels as built. The kernel image without FMA is a separate opt-in (`DSX_NOFMA`, feature `nofma`).
 
+## Experimental verification windows
+
+Set `DSX_DSPARK_WINDOW=1` with `--dspark` to try longer prefixes while copying.
+The normal copy gate, context limits and alternating plain windows still apply.
+The controller asks for the full available block, then scores prefixes by expected
+tokens per millisecond including catch-up, drafting and verification. It can try
+a prefix with at least 85% estimated joint acceptance until that length has two
+measurements. The first five timings of each length share equal weight, then
+an exponential moving average tracks changes. During the first two passes per
+block position in aggregate, losing probes can retry every 16 copying steps.
+The confidence cut must be enabled for prefix selection.
+
+This option is off by default. It keeps learned state in `dspark-window-control.json`
+and leaves `dspark-control.json` alone. Length timings start fresh on every launch.
+Longer verification can increase host expert traffic. Compare against both ordinary
+`--dspark` and plain decoding on your workload before enabling it.
+
 ## Knobs for development
 
 | | |

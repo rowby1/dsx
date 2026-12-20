@@ -45,6 +45,9 @@ pub struct SpecControl {
     /// which verify sizes have been measured; unmeasured ones are extrapolated from them, so a size is never
     /// written off on its prior alone; every EXPLORE_EVERY passes the next longer draft is tried when close
     measured: Vec<bool>,
+    // Optional full-block selection. Count each size separately so one slow
+    // first pass cannot determine the price of all longer windows.
+    window_samples: Option<Vec<u8>>,
     passes: usize,
     /// tokens decoded since a pass last paid (learned across requests and restarts, see `Learned`)
     pub since_paid: u64,
@@ -135,6 +138,7 @@ impl SpecControl {
             conf: 0.0,
             conf_paid: 1.0,
             measured: vec![false; max + 2],
+            window_samples: None,
             passes: 0,
             since_paid: 0,
             on: true,
@@ -295,6 +299,34 @@ impl SpecControl {
         (my + slope.max(0.0) * (t as f64 - mx)).max(self.step_ms)
     }
 
+    pub fn price_catch_up(&self) -> bool {
+        self.window_samples.is_some()
+    }
+
+    /// Opt in to selecting the prefix after seeing the whole confidence vector.
+    pub fn enable_windows(&mut self) {
+        self.window_samples = Some(vec![0; self.max + 1]);
+    }
+
+    // Keep recovery probes bounded even if no high-confidence block arrives.
+    // Only an active copying window can spend this extra exploration budget.
+    fn window_length(&mut self, room: usize) -> usize {
+        if room == 0 {
+            return 0;
+        }
+        self.probing = !(1..=room).any(|l| self.rate(l) > self.rate(0));
+        if self.probing {
+            self.since_probe += 1;
+            let calibrating = self.passes < 2 * self.max;
+            let gap = if calibrating { PROBE_MIN } else { self.probe_gap };
+            if self.since_probe < gap {
+                return 0;
+            }
+        }
+        self.since_probe = 0;
+        room // one fixed-cost block; cut() prices the prefixes
+    }
+
     /// draft length for the next token (0 = plain), at most `room`
     pub fn choose(&mut self, room: usize) -> usize {
         // drafts only while the answer copies (no probes either: on new text they cost more than they find)
@@ -316,6 +348,9 @@ impl SpecControl {
             return 0;
         }
         let room = room.min(self.max);
+        if self.window_samples.is_some() {
+            return self.window_length(room);
+        }
         let rates: Vec<f64> = (0..=room).map(|l| self.rate(l)).collect();
         let top = rates.iter().cloned().fold(0.0, f64::max);
         // within 2 % the longer draft: its estimate rests on more evidence and the verify cost is flat per token
@@ -370,13 +405,26 @@ impl SpecControl {
         let l = l.min(conf.len());
         let (mut reach, mut exp) = (1.0, 1.0);
         let mut best = (0, 1.0 / self.step_ms);
+        let mut explore = 0;
         for i in 0..l {
             reach *= self.accept_p(i, conf[i]);
             exp += reach;
-            let r = exp / self.verify_cost(i + 2);
+            // Compare complete rounds when learning windows. A sufficiently
+            // reliable prefix can probe an unpriced length twice, shortest first.
+            let mut ms = self.verify_cost(i + 2);
+            if let Some(samples) = &self.window_samples {
+                ms += self.draft_ms;
+                if self.on && reach >= 0.85 && samples[i + 1] < 2 && explore == 0 {
+                    explore = i + 1;
+                }
+            }
+            let r = exp / ms;
             if r > best.1 {
                 best = (i + 1, r);
             }
+        }
+        if explore > 0 {
+            return explore;
         }
         // a probe still verifies its first draft: a bin learned bad gets the chance to be learned good again
         if self.probing && l > 0 { best.0.max(1) } else { best.0 }
@@ -404,9 +452,15 @@ impl SpecControl {
 
     /// a pass drafted `l` (taking `draft_ms`), verified them in `verify_ms`, accepted `j`
     pub fn note_pass(&mut self, l: usize, j: usize, draft_ms: f64, verify_ms: f64) {
+        if let Some(samples) = &mut self.window_samples {
+            samples[l] = samples[l].saturating_add(1);
+        }
         Self::ema(&mut self.draft_ms, draft_ms, 0.2);
         if self.measured[l + 1] {
-            Self::ema(&mut self.verify_ms[l + 1], verify_ms, 0.2);
+            // The first sample can be a cold pass. Give the second and third
+            // measurements equal weight before settling on the usual EMA.
+            let weight = self.window_samples.as_ref().map_or(0.2, |n| 1.0 / f64::from(n[l].clamp(1, 5)));
+            Self::ema(&mut self.verify_ms[l + 1], verify_ms, weight);
         } else {
             self.verify_ms[l + 1] = verify_ms;
             self.measured[l + 1] = true;
@@ -449,6 +503,50 @@ pub fn top_prob(logits: &[f32]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_probe_reliable_prefixes_only_and_respect_room() {
+        let mut c = super::SpecControl::new(5);
+        c.enable_windows();
+        assert_eq!(c.choose(5), 0);
+        c.copy_run = super::COPY_RUN;
+        assert_eq!(c.choose(0), 0);
+        c.step_ms = 30.0;
+        assert_eq!(c.choose(3), 3);
+        for n in 1..=5 {
+            for _ in 0..2 {
+                assert_eq!(c.cut(&[12.0; 5], 5), n);
+                c.note_pass(n, n, 10.0, 60.0 + n as f64);
+            }
+        }
+        assert_eq!(c.cut(&[12.0; 5], 5), 5);
+        assert_eq!(c.cut(&[-12.0; 5], 5), 0);
+        assert_eq!(c.cut(&[12.0; 5], 2), 2);
+    }
+
+    #[test]
+    fn windows_reprice_a_cold_first_pass() {
+        let mut c = super::SpecControl::new(5);
+        c.enable_windows();
+        c.note_pass(2, 2, 8.0, 100.0);
+        c.note_pass(2, 2, 8.0, 50.0);
+        assert_eq!(c.verify_cost(3), 75.0);
+    }
+
+    #[test]
+    fn windows_back_off_and_do_not_override_plain_periods() {
+        let mut c = super::SpecControl::new(5);
+        c.enable_windows();
+        c.copy_run = super::COPY_RUN;
+        c.step_ms = 1.0;
+        for _ in 1..super::PROBE_MIN {
+            assert_eq!(c.choose(5), 0);
+        }
+        assert_eq!(c.choose(5), 5);
+        assert_eq!(c.cut(&[-12.0; 5], 5), 1);
+        c.on = false;
+        assert_eq!(c.choose(5), 0);
+    }
+
     #[test]
     fn finds_the_newest_continuation() {
         let c = [1, 2, 3, 9, 9, 1, 2, 3, 7, 8, 5, 1, 2, 3];
