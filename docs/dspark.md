@@ -147,6 +147,27 @@ Request-local estimates reset even when the regular DSpark history is restored
 from `dspark-load-control.json`. This policy does not change routing or
 the acceptance test. Its priors may be unsuitable for other hosts.
 
+### Sharing inactive draft memory on two GPUs
+
+`DSX_DSPARK_RECYCLE=1` is an opt-in experiment for the NVIDIA server.
+Use it with `--dspark`, an adaptive auxiliary T16 store, a CPU worker
+and a host arena containing every target expert. It was designed for
+`DSX_DSPARK_WINDOW=load`. Keep the default off for other configurations.
+The auxiliary GPU runs the draft layers. The main GPU applies its existing
+output projection to a peer copy of the normalized rows and returns logits.
+The auxiliary placement reserves the private draft stack and 256 MiB of
+headroom. The main GPU also needs staging buffers for these transfers.
+
+The FP4 draft experts and the tail of the auxiliary T16 store occupy the
+same bytes at different times. On first use, flush target swaps, evict
+overlapping slots to the CPU and load draft weights. After 64 plain steps
+or at request completion, refill the vacant slots with high-scoring CPU
+experts of matching types. Draft pointers remain inactive until the next
+load. Private attention weights, rings and scratch stay resident throughout.
+The two transfers have real costs, especially on short or intermittent
+copy runs. The server logs slot counts and elapsed times at both transitions.
+The per-pass controller does not price these transitions.
+
 ## Knobs for development
 
 | | |

@@ -27,6 +27,12 @@ fn dn16(g: &Gpu, ptr: u64, n: usize) -> f32 {
     g.download::<u16>(ptr, n).map(|v| nrm(&v.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect::<Vec<_>>())).unwrap_or(f32::NAN)
 }
 
+mod recycle;
+
+pub(super) fn recycling() -> bool {
+    std::env::var("DSX_DSPARK_RECYCLE").as_deref() == Ok("1")
+}
+
 struct DLayer {
     attn_norm: Buf,
     ffn_norm: Buf,
@@ -46,7 +52,7 @@ struct DLayer {
     /// resident ones in `slots`; `wtab` / `stab` point a resident expert at its slot and any other at zeros (a draft
     /// expert that is not resident adds nothing: drafts are guesses, the verify pass keeps decoding exact)
     host: Vec<[Mat; 3]>,
-    slots: Vec<[DMat; 3]>,
+    slots: Vec<[recycle::Weight; 3]>,
     slot_of: Vec<Option<usize>>,
     who: Vec<usize>,
     wtab_h: [Vec<u64>; 3],
@@ -130,7 +136,8 @@ struct Side {
     actq: Buf,
     attn_part: Buf,
     freqs0: Buf,
-    head: DMat,
+    head: Option<DMat>,
+    main_io: Option<(Buf, Buf)>,
     /// on the main GPU: the 1/hc mixes that make the hc-means of the captured rows
     mhmix_main: Buf,
     /// free memory before the stack's first byte on this GPU
@@ -148,18 +155,23 @@ impl Side {
             k.insert(n, g.kernel(n)?);
         }
         // the head: the main GPU's device bytes as they are (q8r repacked at upload), once, through the host
-        let hb: Vec<u8> = gm.g.download(gm.head.buf.ptr, gm.head.buf.bytes)?;
-        let hs = match gm.head.scale.as_ref() {
-            Some(s) => Some(g.upload(&gm.g.download::<u8>(s.ptr, s.bytes)?)?),
-            None => None,
+        let head = if recycling() { None } else {
+            let hb: Vec<u8> = gm.g.download(gm.head.buf.ptr, gm.head.buf.bytes)?;
+            let hs = match gm.head.scale.as_ref() {
+                Some(s) => Some(g.upload(&gm.g.download::<u8>(s.ptr, s.bytes)?)?),
+                None => None,
+            };
+            Some(DMat { buf: g.upload(&hb)?, scale: hs, ty: gm.head.ty, rows: gm.head.rows, cols: gm.head.cols, act_fp8: gm.head.act_fp8, q8r: gm.head.q8r, q6: None })
         };
-        let head = DMat { buf: g.upload(&hb)?, scale: hs, ty: gm.head.ty, rows: gm.head.rows, cols: gm.head.cols, act_fp8: gm.head.act_fp8, q8r: gm.head.q8r, q6: None };
         let mut mhmix = vec![0f32; 24];
         mhmix[..4].fill(0.25);
         Ok(Side {
             actq: g.alloc_zeroed(8 * 32768 * 4)?,
             attn_part: g.alloc_zeroed(8 * ATTN_SPLITS * c.n_heads * (c.head_dim + 2) * 4)?,
             freqs0: f32buf(&g, &m.ropes.0.freqs)?,
+            main_io: if head.is_none() {
+                Some((gm.g.alloc(crate::handoff::MAXT * c.dim * 4)?, gm.g.alloc(crate::handoff::MAXT * gm.head.rows * 4)?))
+            } else { None },
             head,
             mhmix_main: gm.g.upload(&mhmix)?,
             free0,
@@ -200,7 +212,7 @@ const MH_ROWS: usize = 64;
 
 fn dev_of<'a>(side: &'a Option<Side>, gm: &'a GpuModel<'a>) -> Dev<'a> {
     match side {
-        Some(s) => Dev { g: &s.g, k: &s.k, actq: s.actq.ptr, attn_part: s.attn_part.ptr, freqs0: s.freqs0.ptr, head: &s.head, c: &gm.m.cfg, q8r1: gm.q8r1, sk1: gm.sk1, main: None },
+        Some(s) => Dev { g: &s.g, k: &s.k, actq: s.actq.ptr, attn_part: s.attn_part.ptr, freqs0: s.freqs0.ptr, head: s.head.as_ref().unwrap_or(&gm.head), c: &gm.m.cfg, q8r1: gm.q8r1, sk1: gm.sk1, main: None },
         None => Dev { g: &gm.g, k: &gm.k, actq: gm.actq.ptr, attn_part: gm.attn_part.ptr, freqs0: gm.freqs.0.ptr, head: &gm.head, c: &gm.m.cfg, q8r1: gm.q8r1, sk1: gm.sk1, main: Some(gm) },
     }
 }
@@ -329,6 +341,7 @@ impl Drop for Prefault {
 }
 
 pub struct DsparkGpu {
+    loan: Option<recycle::Loan>,
     layers: Vec<DLayer>,
     main_proj: DMat,
     main_norm: Buf,
@@ -397,7 +410,7 @@ impl DsparkGpu {
     pub fn estimate_bytes(dir: &Path) -> Result<usize> {
         let st = SafeTensors::open_prefix(dir, "mtp.")?;
         let ne = 128.0f64;
-        let slots = std::env::var("DSX_DSPARK_SLOTS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0).clamp(1.0, ne);
+        let slots = if recycling() { 0.0 } else { std::env::var("DSX_DSPARK_SLOTS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0).clamp(1.0, ne) };
         let w: usize = st.tensors.iter().map(|(k, t)| if k.contains(".ffn.experts.") { ((t.end - t.start) as f64 * (slots + 1.0) / ne) as usize } else { t.end - t.start }).sum();
         // F32 / BF16 vectors are uploaded as f32 (at most 2x), the Markov embedding again as a bf16 table
         let extra: usize = st.tensors.iter().filter(|(k, t)| t.dtype != "I8" && t.dtype != "F8_E4M3" && !k.contains("experts")).map(|(_, t)| t.end - t.start).sum();
@@ -434,6 +447,7 @@ impl DsparkGpu {
         // resident draft experts per layer (DSX_DSPARK_SLOTS, default 16 of 128: on an RTX 3090 + CMP 170HX 16 measured
         // +1.5 % on prose and +2.3 % on code over 32, the freed memory holding main-model experts)
         let nslots = std::env::var("DSX_DSPARK_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).clamp(1, ne);
+        let mut loan = if recycling() { Some(recycle::Loan::new(gm, g.ordinal)?) } else { None };
         let mut zero: Option<[DMat; 3]> = None;
         // the heat a previous run saved: its hottest experts start resident (else the router bias decides)
         let saved_heat: Option<Vec<Vec<f64>>> = Self::heat_path(dir)
@@ -469,16 +483,19 @@ impl DsparkGpu {
             for &e in order.iter().take(nslots) {
                 slot_of[e] = Some(slots.len());
                 who.push(e);
-                slots.push([up(g, &host[e][0])?, up(g, &host[e][1])?, up(g, &host[e][2])?]);
+                slots.push([
+                    recycle::Weight::new(g, &host[e][0], &mut loan)?,
+                    recycle::Weight::new(g, &host[e][1], &mut loan)?,
+                    recycle::Weight::new(g, &host[e][2], &mut loan)?,
+                ]);
             }
             let ptrs = |j: usize, s: bool| -> Vec<u64> {
                 (0..ne)
                     .map(|e| {
-                        let m = match slot_of[e] {
-                            Some(i) => &slots[i][j],
-                            None => &zr[j],
-                        };
-                        if s { m.scale.as_ref().unwrap().ptr } else { m.buf.ptr }
+                        match slot_of[e] {
+                            Some(i) => if s { slots[i][j].scale } else { slots[i][j].ptr },
+                            None => if s { zr[j].scale.as_ref().unwrap().ptr } else { zr[j].buf.ptr },
+                        }
                     })
                     .collect()
             };
@@ -587,6 +604,7 @@ impl DsparkGpu {
         let (free1, _) = g.mem_info()?;
         let ordinal = g.ordinal;
         let ds = DsparkGpu {
+            loan,
             layers,
             main_proj,
             main_norm,
@@ -837,6 +855,7 @@ impl DsparkGpu {
     /// `next`. Returns (drafts, confidence): drafts[i] is the guess for position pos + 2 + i.
     pub fn draft(&mut self, gm: &GpuModel, pos: usize, next: u32) -> Result<(Vec<u32>, Vec<f32>)> {
         let _rb = Rebind(&gm.g);
+        self.ensure_active()?;
         self.catch_up(gm, pos)?;
         let m = gm.m;
         let c = &m.cfg;
@@ -931,7 +950,17 @@ impl DsparkGpu {
         // head: the main model's logits per row, then in order the Markov bias of the previous token and greedy
         g.launch(dv.k["hc_pre"], (bl as u32, 1, 1), 256, 0, &[Arg::P(b.h.ptr), Arg::P(b.mix_f.ptr), Arg::I(0), Arg::P(b.x.ptr), Arg::I(d as i32)])?;
         dv.rms_rows(b.x.ptr, &self.norm, b.x.ptr, d, bl, false)?;
-        dv.gemv_t(dv.head, b.x.ptr, b.logits.ptr, bl)?;
+        if let Some((x, logits)) = self.side.as_ref().and_then(|s| s.main_io.as_ref()) {
+            // Only move the small activation and logits, not a second copy of the output matrix.
+            g.sync()?;
+            gm.g.peer_copy(g, false, x.ptr, b.x.ptr, bl * d * 4)?;
+            gm.gemv_t(&gm.head, x.ptr, logits.ptr, bl)?;
+            gm.g.peer_copy(g, true, b.logits.ptr, logits.ptr, bl * gm.head.rows * 4)?;
+            gm.g.sync()?;
+            g.bind();
+        } else {
+            dv.gemv_t(dv.head, b.x.ptr, b.logits.ptr, bl)?;
+        }
         pf.mark(g, "head logits");
         // in order on the device: Markov embedding of the previous token, its bias over the vocabulary, greedy
         let rank = self.markov_embed.cols;
@@ -1044,10 +1073,9 @@ impl DsparkGpu {
                 }
                 for j in 0..3 {
                     let (m, s) = (&l.host[e][j], &l.slots[si][j]);
-                    g.htod_sync(s.buf.ptr, m.bytes())?;
-                    g.htod_sync(s.scale.as_ref().unwrap().ptr, m.scale_bytes())?;
-                    l.wtab_h[j][e] = s.buf.ptr;
-                    l.stab_h[j][e] = s.scale.as_ref().unwrap().ptr;
+                    s.upload(g, m)?;
+                    l.wtab_h[j][e] = s.ptr;
+                    l.stab_h[j][e] = s.scale;
                     l.wtab_h[j][victim] = self._zero[j].buf.ptr;
                     l.stab_h[j][victim] = self._zero[j].scale.as_ref().unwrap().ptr;
                     g.htod_sync(l.wtab[j].ptr, &l.wtab_h[j])?;

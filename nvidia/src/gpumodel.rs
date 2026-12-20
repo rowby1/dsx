@@ -791,11 +791,16 @@ impl<'m> GpuModel<'m> {
         if draft > 0 {
             let want = std::env::var("DSX_DSPARK_GPU").ok().and_then(|v| v.trim().parse::<i32>().ok());
             // on an aux GPU the stack also needs a copy of the main head, its own kernel module and scratch
-            let aux_need = draft + gm.head.buf.bytes + gm.head.scale.as_ref().map_or(0, |s| s.bytes) + (512 << 20);
+            let aux_need = if dspark::recycling() {
+                draft + (256 << 20)
+            } else {
+                draft + gm.head.buf.bytes + gm.head.scale.as_ref().map_or(0, |s| s.bytes) + (512 << 20)
+            };
             let pick = match want {
                 Some(o) => aux_g.iter().position(|a| a.0.ordinal == o && a.1 >= aux_need),
                 None => aux_g.iter().enumerate().filter(|(_, a)| a.1 >= 4 * aux_need).max_by_key(|(_, a)| a.1).map(|(i, _)| i),
             };
+            anyhow::ensure!(!dspark::recycling() || pick.is_some(), "DSpark recycle requires an auxiliary GPU");
             let set = match pick {
                 Some(i) => {
                     aux_g[i].1 -= aux_need;

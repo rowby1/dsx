@@ -17,6 +17,61 @@ struct Slot {
     dn: GType,
 }
 
+/// Storage temporarily lent to the draft stack. No owning device pointers.
+pub(crate) struct Vacant(Slot);
+
+impl Vacant {
+    pub(crate) fn types(&self) -> (GType, GType) {
+        (self.0.gu, self.0.dn)
+    }
+}
+
+impl GpuExperts {
+    pub(crate) fn draft_range(&self) -> Option<std::ops::Range<u64>> {
+        (self.swap.is_some() && self.slots.values().all(|s| is_t16(s.gu) && is_t16(s.dn)))
+            .then_some(self.buf.ptr..self.buf.ptr + self.buf.bytes as u64)
+    }
+
+    /// At a pass boundary, after flushing all swaps. Invalidate whole
+    /// slots, including the one possibly straddling the start of the loan.
+    pub(crate) fn lend_tail(&mut self, g: &Gpu, start: u64) -> Result<Vec<((usize, usize), Vacant)>> {
+        anyhow::ensure!(self.pending().next().is_none() && self.draft_range().is_some_and(|r| r.contains(&start)), "invalid draft loan");
+        let keys: Vec<_> = self.slots.iter().filter_map(|(&key, s)| {
+            let end = s.down + crate::t16::matrix_bytes(s.dn, self.inter, self.dim) as u64;
+            (end > start).then_some(key)
+        }).collect();
+        anyhow::ensure!(!keys.is_empty() && keys.len() <= 1024, "unexpected draft loan size");
+        g.sync()?;
+        let mut out = Vec::with_capacity(keys.len());
+        for (l, e) in keys {
+            self.write_entry(g, l, e, None)?;
+            out.push(((l, e), Vacant(self.slots.remove(&(l, e)).unwrap())));
+        }
+        g.sync()?;
+        Ok(out)
+    }
+
+    /// Reuse one flushed swap stage. Each copy and repack uses the same
+    /// stream, so a following copy cannot clobber a repack's input.
+    pub(crate) fn refill(&mut self, g: &Gpu, key: (usize, usize), slot: Vacant, raw: [&[u8]; 3]) -> Result<()> {
+        let s = slot.0;
+        anyhow::ensure!(!self.slots.contains_key(&key) && self.pending().next().is_none(), "slot already in use");
+        let stage = &self.swap.as_ref().unwrap().stage[0].0;
+        for (src, dst, ty, rows, cols) in [
+            (raw[0], s.gate, s.gu, self.inter, self.dim),
+            (raw[1], s.up, s.gu, self.inter, self.dim),
+            (raw[2], s.down, s.dn, self.dim, self.inter),
+        ] {
+            anyhow::ensure!(src.len() <= stage.bytes && src.len() == crate::t16::matrix_bytes(ty, cols, rows), "incompatible T16 refill");
+            g.htod(stage.ptr, src)?;
+            repack(g, ty, stage.ptr, dst, rows, cols)?;
+        }
+        self.write_entry(g, key.0, key.1, Some(&s))?;
+        self.slots.insert(key, s);
+        Ok(())
+    }
+}
+
 /// One expert's GGUF matrices: gate/up [inter][dim] in type `gu`, down [dim][inter] in `dn`.
 pub struct RawExpert<'a> {
     pub gate: &'a [u8],
