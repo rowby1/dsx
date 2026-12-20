@@ -491,6 +491,11 @@ impl SpecControl {
         }
     }
 
+    /// Sustained-copy decisions use repetition and measured time alone.
+    pub fn needs_top_prob(&self) -> bool {
+        self.copy_probe.is_none()
+    }
+
     /// the main model's top probability for the token just decided (any path)
     pub fn note_conf(&mut self, pmax: f64) {
         Self::ema(&mut self.conf, pmax, 0.2);
@@ -555,7 +560,9 @@ mod tests {
     #[test]
     fn copy_probes_respect_bounds_losses_and_request_reset() {
         let mut c = super::SpecControl::new(5);
+        assert!(c.needs_top_prob());
         c.enable_copy_probes();
+        assert!(!c.needs_top_prob());
         c.copy_run = 11;
         assert_eq!(c.choose(5), 0);
         c.copy_run = 12;

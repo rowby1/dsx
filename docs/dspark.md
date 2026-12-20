@@ -103,6 +103,17 @@ cooldown resets for each request. The usual long-term skip for unpaid
 drafting uses its own `dspark-copy-control.json`. The threshold is a
 heuristic, and a long match can still be expensive with host experts.
 
+Copy probes do not read the target model's top probability. The server
+skips that logits scan on both plain and verified steps. It still records
+hidden states so that a later draft has a continuous history.
+
+For T16 CPU experts, `DSX_T16_ASSIST=1` lets the dedicated decode
+coordinator join the pool during multi-token verification as well as
+single-token steps. This requires a separate coordinator CPU and worker
+timing disabled. The pool shares a packed list of routed tokens and
+retains scratch space up to the largest active workload seen. Verification
+still waits for all CPU results in their original layer.
+
 ## Knobs for development
 
 | | |

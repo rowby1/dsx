@@ -137,6 +137,9 @@ pub mod t16prof {
 /// T16 calls (t16k): per (expert, token) the int8 activations of gate, up and down, the raw gate / up outputs and h
 #[derive(Default)]
 struct T16Scratch {
+    // One packed slot per nonzero (expert, token), shared by all pool workers.
+    starts: Vec<usize>,
+    units: Vec<(usize, usize)>,
     ag: Vec<super::t16k::Act>,
     au: Vec<super::t16k::Act>,
     ad: Vec<super::t16k::Act>,
@@ -204,7 +207,7 @@ impl CpuMoe {
         assert!(inter % QK == 0 && dim % RD == 0);
         let ne = ex.len();
         if crate::t16::k2(ex[0].gu).is_some() {
-            return self.forward_t16(ex, dim, inter, x, t, w, out, assist && t == 1 && !t16prof::on());
+            return self.forward_t16(ex, dim, inter, x, t, w, out, assist && !t16prof::on());
         }
         let gu: Vec<GType> = ex.iter().map(|e| e.gu).collect();
         self.xa.reset(t, dim, &gu);
@@ -264,30 +267,48 @@ impl CpuMoe {
             assert_eq!(e.inter(dim), inter);
             assert!(crate::t16::k2(e.gu).is_some() && crate::t16::k2(e.dn).is_some(), "T16 mixed with other expert types");
         }
-        let toks: Vec<Vec<usize>> = (0..ne).map(|e| (0..t).filter(|&j| w[e * t + j] != 0.0).collect()).collect();
+        // Preserve expert and token order. Grow scratch to the high-water mark
+        // instead of dropping nested vectors whenever the next layer is sparser.
         let s = &mut self.t16;
-        let slots = ne * MAX_TOKENS;
-        for v in [&mut s.ag, &mut s.au, &mut s.ad] {
-            v.resize_with(slots, Default::default);
+        s.units.clear();
+        s.starts.clear();
+        if self.toks.len() < ne {
+            self.toks.resize_with(ne, Vec::new);
         }
-        for (e, tk) in toks.iter().enumerate() {
-            for j in 0..tk.len() {
-                let i = e * MAX_TOKENS + j;
-                for (a, k) in [(&mut s.ag[i], dim), (&mut s.au[i], dim), (&mut s.ad[i], inter)] {
-                    a.x4.resize(k / 2, 0);
-                    a.x8.resize(k / 2, 0);
-                    if super::t16k::mul1() {
-                        a.x1.resize(k, 0);
-                        a.xm1.resize(k, 0);
-                    }
-                    a.d.resize(k / 256, 0.0);
-                    a.s.resize(k / 256, 0);
+        let toks = &mut self.toks[..ne];
+        for (e, tk) in toks.iter_mut().enumerate() {
+            tk.clear();
+            tk.extend((0..t).filter(|&j| w[e * t + j] != 0.0));
+            s.starts.push(s.units.len());
+            s.units.extend((0..tk.len()).map(|j| (e, j)));
+        }
+        let (starts, units, toks) = (&s.starts, &s.units, &*toks);
+        let slots = units.len();
+        if slots == 0 {
+            return;
+        }
+        for v in [&mut s.ag, &mut s.au, &mut s.ad] {
+            if v.len() < slots {
+                v.resize_with(slots, Default::default);
+            }
+        }
+        for i in 0..slots {
+            for (a, k) in [(&mut s.ag[i], dim), (&mut s.au[i], dim), (&mut s.ad[i], inter)] {
+                a.x4.resize(k / 2, 0);
+                a.x8.resize(k / 2, 0);
+                if super::t16k::mul1() {
+                    a.x1.resize(k, 0);
+                    a.xm1.resize(k, 0);
                 }
+                a.d.resize(k / 256, 0.0);
+                a.s.resize(k / 256, 0);
             }
         }
         for v in [&mut s.g, &mut s.u, &mut s.h] {
-            v.resize_with(slots, Vec::new);
-            for b in v.iter_mut() {
+            if v.len() < slots {
+                v.resize_with(slots, Vec::new);
+            }
+            for b in &mut v[..slots] {
                 b.resize(inter, 0.0);
             }
         }
@@ -321,7 +342,6 @@ impl CpuMoe {
             let (ag, au, ad, gb, ub, hb, outp) = (&ag, &au, &ad, &gb, &ub, &hb, &outp);
             t16prof::mark(c.id, 0);
             // 1. x for gate and up
-            let units: Vec<(usize, usize)> = toks.iter().enumerate().flat_map(|(e, tk)| (0..tk.len()).map(move |j| (e, j))).collect();
             loop {
                 let i = next[0].0.fetch_add(1, Relaxed);
                 if i >= units.len() * groups {
@@ -329,7 +349,7 @@ impl CpuMoe {
                 }
                 let ((e, j), gr) = (units[i / groups], i % groups);
                 let (k2, xr) = (crate::t16::k2(ex[e].gu).unwrap(), &x[toks[e][j] * dim..(toks[e][j] + 1) * dim]);
-                let si = e * MAX_TOKENS + j;
+                let si = starts[e] + j;
                 prep_group(xr, scales(ex[e].gate, k2, dim, inter).0, gr, &mut *ag.0.add(si));
                 prep_group(xr, scales(ex[e].up, k2, dim, inter).0, gr, &mut *au.0.add(si));
             }
@@ -350,7 +370,7 @@ impl CpuMoe {
                 let (k2, k2d) = (crate::t16::k2(ex[e].gu).unwrap(), crate::t16::k2(ex[e].dn).unwrap());
                 // all of the expert's tokens per call: each tile decoded once per up to 8 tokens
                 let nt = tk.len();
-                let si = |j: usize| e * MAX_TOKENS + j.min(nt - 1);
+                let si = |j: usize| starts[e] + j.min(nt - 1);
                 for (acts, outs, mat) in [(ag, gb, ex[e].gate), (au, ub, ex[e].up)] {
                     let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*acts.0.add(si(j)));
                     let mut o: [&mut [f32]; MAX_TOKENS] =
@@ -362,7 +382,7 @@ impl CpuMoe {
                 if cnt[e * nb + b].fetch_add(wc as u32, AcqRel) == 16 - wc as u32 {
                     let (svg, svu) = (scales(ex[e].gate, k2, dim, inter).1, scales(ex[e].up, k2, dim, inter).1);
                     for (j, &tok) in tk.iter().enumerate() {
-                        let si = e * MAX_TOKENS + j;
+                        let si = starts[e] + j;
                         let (g, u, h) = (&mut *gb.0.add(si), &mut *ub.0.add(si), &mut *hb.0.add(si));
                         for o in [256 * b, 256 * b + 128] {
                             post_block(&mut g[o..], svg, o);
@@ -399,7 +419,7 @@ impl CpuMoe {
                     if nt == 0 {
                         continue;
                     }
-                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(e * MAX_TOKENS + j.min(nt - 1)));
+                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(starts[e] + j.min(nt - 1)));
                     {
                         let mut o: [&mut [f32]; MAX_TOKENS] = std::array::from_fn(|_| Default::default());
                         for (oj, y) in o.iter_mut().zip(ys.iter_mut()).take(nt) {
@@ -927,11 +947,11 @@ mod tests {
         // every schedule gives the barrier schedule's outputs bit for bit (1-6 experts of 1 token, and windows)
         let mut base = CpuMoe::new(Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)));
         base.t16_sched = T16Sched::BARRIER;
-        for (t, ne, gu, dn) in [(1usize, 1usize, GType::T16K15, GType::T16K2), (1, 3, GType::T16K2, GType::T16K25), (1, 6, GType::T16K15, GType::T16K25), (5, 4, GType::T16K25, GType::T16K15)] {
+        for (t, ne, gu, dn) in [(1usize, 1usize, GType::T16K15, GType::T16K2), (1, 3, GType::T16K2, GType::T16K25), (1, 6, GType::T16K15, GType::T16K25), (5, 4, GType::T16K25, GType::T16K15), (6, 7, GType::T16K2, GType::T16K2), (2, 2, GType::T16K15, GType::T16K25)] {
             let mats: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..ne).map(|_| (mat(gu, dim, inter), mat(gu, dim, inter), mat(dn, inter, dim))).collect();
             let ew: Vec<ExpertW> = mats.iter().map(|m| ExpertW { gu, gate: &m.0, up: &m.1, dn, down: &m.2 }).collect();
             let x: Vec<f32> = (0..t * dim).map(|_| f()).collect();
-            let w: Vec<f32> = (0..ne * t).map(|i| if i % 4 == 3 && t > 1 { 0.0 } else { 0.2 + 0.1 * (i % 5) as f32 }).collect();
+            let w: Vec<f32> = (0..ne * t).map(|i| if t > 1 && (i % 4 == 3 || i / t == 1) { 0.0 } else { 0.2 + 0.1 * (i % 5) as f32 }).collect();
             let mut want = vec![0f32; t * dim];
             base.forward(&ew, dim, &x, t, &w, &mut want);
             for sched in [T16Sched { tper: 2, tw: 1, pipe: true }, T16Sched { tper: 1, tw: 2, pipe: false }, T16Sched { tper: 0, tw: 1, pipe: true }, T16Sched { tper: 3, tw: 1, pipe: true }] {
