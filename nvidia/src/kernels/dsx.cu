@@ -847,12 +847,11 @@ extern "C" __global__ void compress_pool(const float *kv_state, const float *sco
 // ---------------------------------------------------------------- router
 // scores = sqrt(softplus(logit)); pick top-k of scores + bias; weights = score / sum * route_scale.
 // logits: [T][E]. out_idx [T][k], out_w [T][k]. grid T, block 32 (E = 384, k = 6).
-extern "C" __global__ void router_topk(const float *logits, const float *bias, int *out_idx, float *out_w, int E, int k,
-                                       float route_scale, const float *sel_bonus) {
-  // one warp per token; lane holds the keys of experts lane, lane + 32, ... in registers (E <= 512)
-  int t = blockIdx.x, lane = threadIdx.x;
+// Keep the exact tie break and normalization for both publication paths.
+__device__ __forceinline__ void route_warp(const float *logits, const float *bias, int *out_idx, float *out_w, int E, int k,
+                                       float route_scale, const float *sel_bonus, int t, float *sc) {
   const float *lg = logits + (size_t)t * E;
-  __shared__ float sc[512];
+  int lane = threadIdx.x & 31;
   float key[16];
 #pragma unroll
   for (int j = 0; j < 16; j++) {
@@ -895,6 +894,12 @@ extern "C" __global__ void router_topk(const float *logits, const float *bias, i
     out_idx[t * k + lane] = sel[lane];
     out_w[t * k + lane] = sc[sel[lane]] / (wsum + 1e-20f) * route_scale;
   }
+}
+
+extern "C" __global__ void router_topk(const float *logits, const float *bias, int *out_idx, float *out_w, int E, int k,
+                                       float route_scale, const float *sel_bonus) {
+  __shared__ float sc[512];
+  route_warp(logits, bias, out_idx, out_w, E, k, route_scale, sel_bonus, blockIdx.x, sc);
 }
 
 // ---------------------------------------------------------------- SwiGLU
@@ -1398,7 +1403,7 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 
 // copy this layer's picks and expert inputs (T tokens, k picks each) to mapped host memory, then route_flag = seq.
 // grid 1, block 1024
-extern "C" __global__ void publish_route(const int *sel, const float *wts, int k, const float *x, int dim, uint8_t *xch,
+__device__ __forceinline__ void publish_rows(const int *sel, const float *wts, int k, const float *x, int dim, uint8_t *xch,
                                          uint32_t seq, int T) {
   int *hs = (int *)(xch + XCH_SEL);
   float *hw = (float *)(xch + XCH_WTS), *hx = (float *)(xch + XCH_X);
@@ -1416,6 +1421,22 @@ extern "C" __global__ void publish_route(const int *sel, const float *wts, int k
     __threadfence_system();
     *(volatile uint32_t *)xch = seq;
   }
+}
+
+extern "C" __global__ void publish_route(const int *sel, const float *wts, int k, const float *x, int dim, uint8_t *xch,
+                                         uint32_t seq, int T) {
+  publish_rows(sel, wts, k, x, dim, xch, seq, T);
+}
+
+// One block owns the entire handoff. All T warps must finish before publishing seq.
+extern "C" __global__ void verify_route(const float *logits, const float *bias, int *sel, float *wts,
+                                       int E, int k, float scale, const float *bonus, const float *x,
+                                       int dim, uint8_t *xch, uint32_t seq, int T) {
+  __shared__ float scores[MAXT][512];
+  int t = threadIdx.x >> 5;
+  if (t < T) route_warp(logits, bias, sel, wts, E, k, scale, bonus, t, scores[t]);
+  __syncthreads();
+  publish_rows(sel, wts, k, x, dim, xch, seq, T);
 }
 
 // decode (one token): router_topk + publish_route in one launch, bit-identical to the two. Block 1024: thread e scores
@@ -1903,6 +1924,154 @@ extern "C" __global__ void gemv_q8r4(const int8_t *__restrict__ qs, const float 
       if (lane == 0 && j < nr) y[(size_t)t * ldy + r0 + j] = s;
     }
 }
+
+// Verification only. Full warp tiles, identical 16-element dot products and reduction order to R4.
+template<int R, int NT>
+__device__ __forceinline__ void verify_dot(const int8_t *qs, const __half *d, const float *x, int r0,
+                                            int k, int ldx, int T, float (&acc)[NT][R]) {
+  int lane = threadIdx.x & 31;
+  int nb = k / 32;
+  for (int i = lane * 16; i < k; i += 512) {
+    float w[R][16];
+#pragma unroll
+    for (int j = 0; j < R; j++) {
+      int4 raw = __ldg((const int4 *)(qs + (size_t)(r0 + j) * k + i));
+      const int8_t *q = (const int8_t *)&raw;
+      float sc = __half2float(d[(size_t)(r0 + j) * nb + i / 32]);
+#pragma unroll
+      for (int e = 0; e < 16; e++) w[j][e] = (float)q[e] * sc;
+    }
+    for (int t = 0; t < T; t++) {
+      const float4 *xp = (const float4 *)(x + (size_t)t * ldx + i);
+      float xv[16];
+      *(float4 *)&xv[0] = xp[0];
+      *(float4 *)&xv[4] = xp[1];
+      *(float4 *)&xv[8] = xp[2];
+      *(float4 *)&xv[12] = xp[3];
+#pragma unroll
+      for (int j = 0; j < R; j++) {
+        float s = 0.f;
+#pragma unroll
+        for (int e = 0; e < 16; e++) s += w[j][e] * xv[e];
+        acc[t][j] += s;
+      }
+    }
+  }
+  for (int t = 0; t < T; ++t)
+#pragma unroll
+    for (int j = 0; j < R; ++j) acc[t][j] = warp_sum(acc[t][j]);
+}
+
+template<int T>
+__device__ __forceinline__ void verify_fixed(const int8_t *q, const float *x, float *y, int k,
+                                              int ldx, int ldy, const __half *d) {
+  int r = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+  float a[T][4] = {};
+  verify_dot(q, d, x, r, k, ldx, T, a);
+  if (threadIdx.x % 32 == 0)
+    for (int t = 0; t < T; ++t)
+      for (int j = 0; j < 4; ++j) y[t * ldy + r + j] = a[t][j];
+}
+
+#define FIXED_R4(T) \
+  extern "C" __global__ void verify_r4_##T(const int8_t *q, const float *x, float *y, int k, int ldx, int ldy, const __half *d) { \
+    verify_fixed<T>(q, x, y, k, ldx, ldy, d); \
+  }
+FIXED_R4(2)
+FIXED_R4(3)
+FIXED_R4(4)
+FIXED_R4(5)
+FIXED_R4(6)
+FIXED_R4(7)
+FIXED_R4(8)
+#undef FIXED_R4
+
+// Each warp owns two adjacent pairs, so no cross-warp exchange is needed for RoPE.
+template<int Width>
+__device__ __forceinline__ void fused_qb(const int8_t *q, const __half *d, const float *x, float *y,
+                                     const float *freq, const int *pos, int hd, int rd, int tokens) {
+  const int T = Width ? Width : tokens;
+  int r = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+  float a[Width ? Width : MAXT][4] = {};
+  verify_dot(q, d, x, r, 1280, 1280, T, a);
+  if (threadIdx.x % 32) return;
+  for (int t = 0; t < T; ++t) {
+    for (int j = 0; j < 4; j += 2) {
+      int i = (r + j) % hd - (hd - rd);
+      float u = a[t][j], v = a[t][j+1];
+      if (i >= 0) {
+        float sn, cs;
+        sincosf((float)pos[t] * freq[i/2], &sn, &cs);
+        a[t][j] = u * cs - v * sn;
+        a[t][j+1] = u * sn + v * cs;
+      }
+    }
+    for (int j = 0; j < 4; ++j) y[t * 32768 + r + j] = a[t][j];
+  }
+}
+
+template<int Width>
+__device__ __forceinline__ void fused_ob(const int8_t *q, const __half *d, const float *x,
+                                     float *h, const float *mix, int tokens) {
+  const int T = Width ? Width : tokens;
+  int r = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+  float a[Width ? Width : MAXT][4] = {};
+  verify_dot(q, d, x, r, 8192, 8192, T, a);
+  if (threadIdx.x % 32) return;
+  for (int t = 0; t < T; ++t) {
+    const float *m = mix + t * 24;
+    for (int j = 0; j < 4; ++j) {
+      float *v = h + t * 4 * 5120 + r + j;
+      float r0 = v[0], r1 = v[5120], r2 = v[10240], r3 = v[15360];
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        v[5120*k] = bf16r(m[4+k]*a[t][j] + m[8+k]*r0 + m[12+k]*r1 + m[16+k]*r2 + m[20+k]*r3);
+    }
+  }
+}
+
+// Two rows per matrix to keep the total number of accumulators at 4*T.
+template<int Width>
+__device__ __forceinline__ void fused_shared(const int8_t *g, const __half *gd, const int8_t *u, const __half *ud,
+                                         const float *x, float *h, int inter, float lim, int tokens) {
+  const int T = Width ? Width : tokens;
+  int r = (blockIdx.x * 4 + threadIdx.x / 32) * 2;
+  float gate[Width ? Width : MAXT][2] = {}, up[Width ? Width : MAXT][2] = {};
+  verify_dot(g, gd, x, r, 5120, 5120, T, gate);
+  verify_dot(u, ud, x, r, 5120, 5120, T, up);
+  if (threadIdx.x % 32) return;
+  for (int t = 0; t < T; ++t)
+    for (int j = 0; j < 2; ++j) {
+      float gv = fminf(gate[t][j], lim);
+      float uv = fminf(fmaxf(up[t][j], -lim), lim);
+      h[t * inter + r + j] = bf16r(gv / (1.f + expf(-gv)) * uv);
+    }
+}
+
+// Width zero is the runtime-width control. Fixed epilogues must also specialize
+// their dot loop, or they displace most of the fixed GEMVs in a verification pass.
+#define VERIFY_PROJECTIONS(W) \
+  extern "C" __global__ void verify_qb_##W(const int8_t *q, const __half *d, const float *x, float *y, \
+                                           const float *freq, const int *pos, int hd, int rd, int tokens) { \
+    fused_qb<W>(q, d, x, y, freq, pos, hd, rd, tokens); \
+  } \
+  extern "C" __global__ void verify_ob_##W(const int8_t *q, const __half *d, const float *x, \
+                                           float *h, const float *mix, int tokens) { \
+    fused_ob<W>(q, d, x, h, mix, tokens); \
+  } \
+  extern "C" __global__ void verify_shared_##W(const int8_t *g, const __half *gd, const int8_t *u, const __half *ud, \
+                                               const float *x, float *h, int inter, float lim, int tokens) { \
+    fused_shared<W>(g, gd, u, ud, x, h, inter, lim, tokens); \
+  }
+VERIFY_PROJECTIONS(0)
+VERIFY_PROJECTIONS(2)
+VERIFY_PROJECTIONS(3)
+VERIFY_PROJECTIONS(4)
+VERIFY_PROJECTIONS(5)
+VERIFY_PROJECTIONS(6)
+VERIFY_PROJECTIONS(7)
+VERIFY_PROJECTIONS(8)
+#undef VERIFY_PROJECTIONS
 
 // hc_finish for one token in one warp: lane (j*4+k) owns comb[j][k]; row/col sums by shuffles. m = this lane's raw mix
 // (lanes < 24), o = the token's 24 outputs.

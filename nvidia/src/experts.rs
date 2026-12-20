@@ -893,7 +893,8 @@ impl GpuExperts {
         let old = g.is_pre_sm80() || std::env::var("DSX_T16_GEMV").is_ok_and(|v| v == "0");
         let gemv = |k2: usize| self.k[if old { ["t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5"] } else { ["t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5"] }[k2 - 3]];
         static PAIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !old && t == 1 && *PAIR.get_or_init(|| std::env::var("QE_GU").as_deref() == Ok("1")) {
+        use crate::gpumodel::verify_fuse;
+        if !old && (t == 1 || (t > 1 && verify_fuse::enabled(verify_fuse::T16))) && *PAIR.get_or_init(|| std::env::var("QE_GU").as_deref() == Ok("1")) {
             let xy = |w| (blocks(w).0, 2, 1);
             g.launch(self.k["qe_prep_gu"], xy(picks * dim / 256), 128, 0, &[
                 Arg::P(x), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(dim as i32), Arg::I(inter as i32),

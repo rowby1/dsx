@@ -971,12 +971,14 @@ impl GpuModel<'_> {
             self.loop_swap_ring(li, pass);
             let r = self.prefill_attention(pb, li, r0, n, tn, p0);
             self.loop_swap_ring(li, pass);
-            r?;
+            let post_done = r?;
             if self.prof.is_some() {
                 self.g.sync()?;
                 *self.prof.as_mut().unwrap().entry("prefill attention+indexer").or_default() += tq.elapsed().as_secs_f64();
             }
-            self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
+            if !post_done {
+                self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
+            }
             // ffn half
             let l = &self.layers[li];
             self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
@@ -1030,7 +1032,8 @@ impl GpuModel<'_> {
         self.g.launch(self.k["engram_gate_t"], (c.hc as u32, tn as u32, 1), 1024, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.tmp_ptr()), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
     }
 
-    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, p0: usize) -> Result<()> {
+    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, p0: usize) -> Result<bool> {
+        use super::verify_fuse;
         let m = self.m;
         let c = &m.cfg;
         let (d, hd, nh, w) = (c.dim, c.head_dim, c.n_heads, c.window);
@@ -1046,13 +1049,26 @@ impl GpuModel<'_> {
             self.lora_add(&lo.wq_a, x, d, false, pb.qr.ptr, c.q_lora, n, super::looped::Z_WQA, lo.scale)?;
         }
         self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
-        if pb.tmp.is_some() {
-            self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
-            if let Some(lo) = &lora {
-                self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
+        let verify = self.verify_t > 0 && n > 1 && self.q8r4 && lora.is_none();
+        let project_q = |model: &Self| -> Result<()> {
+            let l = &model.layers[li];
+            let qb = &l.q_b;
+            if verify && verify_fuse::enabled(verify_fuse::QB) && qb.q8r && !qb.act_fp8
+                && (qb.rows, qb.cols) == (32768, 1280) && hd % 4 == 0 && c.rope_dim % 2 == 0 && c.rope_dim <= hd {
+                let (wp, sp, _) = qb.ptrs(0);
+                let f = if compressed { &model.freqs.1 } else { &model.freqs.0 };
+                let name = verify_fuse::projection(&verify_fuse::QUERIES, n);
+                return model.g.launch(model.k[name], (2048, 1, 1), 128, 0, &[
+                    Arg::P(wp), Arg::P(sp), Arg::P(pb.qr.ptr), Arg::P(pb.q.ptr), Arg::P(f.ptr), Arg::P(posr),
+                    Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(n as i32)]);
             }
-            self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
-        }
+            model.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+            if let Some(lo) = &lora {
+                model.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
+            }
+            model.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)
+        };
+        if pb.tmp.is_some() { project_q(self)?; }
         self.gemm(pb, &l.kv, x, pb.kv.ptr, n)?;
         if let Some(lo) = &lora {
             self.lora_add(&lo.wkv, x, d, false, pb.kv.ptr, hd, n, super::looped::Z_WKV, lo.scale)?;
@@ -1131,14 +1147,7 @@ impl GpuModel<'_> {
         } else {
             // Finish every scratch user before Q overwrites the shared buffer. Indexer
             // queries use qr, so delaying q_b leaves their values and all equations unchanged.
-            if pb.tmp.is_none() {
-                let l = &self.layers[li];
-                self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
-                if let Some(lo) = &lora {
-                    self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
-                }
-                self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
-            }
+            if pb.tmp.is_none() { project_q(self)?; }
             let _ = tn;
             let l = &self.layers[li];
             let comp_ptr = if kcomp > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
@@ -1175,11 +1184,21 @@ impl GpuModel<'_> {
             self.lora_up(&lo.wo_a, pb.r.ptr, c.o_groups * c.o_lora, n, super::looped::Z_WOA, lo.scale)?;
         }
         self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.r.ptr), Arg::I(nr as i32)])?;
+        let ob = &l.o_b;
+        if verify && verify_fuse::enabled(verify_fuse::OB) && ob.q8r && !ob.act_fp8
+            && (ob.rows, ob.cols, d, c.hc) == (5120, 8192, 5120, 4) {
+            let (wp, sp, _) = ob.ptrs(0);
+            let name = verify_fuse::projection(&verify_fuse::OUTPUT, n);
+            self.g.launch(self.k[name], (320, 1, 1), 128, 0, &[
+                Arg::P(wp), Arg::P(sp), Arg::P(pb.r.ptr), Arg::P(rowp(pb.h.ptr, 4*d, 4)),
+                Arg::P(rowp(pb.mix_a.ptr, 24, 4)), Arg::I(n as i32)])?;
+            return Ok(true);
+        }
         self.gemm(pb, &l.o_b, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
         if let Some(lo) = &lora {
             self.lora_add(&lo.wo_b, pb.r.ptr, c.o_groups * c.o_lora, false, rowp(pb.a.ptr, d, 4), d, n, super::looped::Z_WOB, lo.scale)?;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// q6-plane weights: rows [r0, r0 + rows) dequantized to f16, x packed from stride ldx, y with stride ldy

@@ -379,7 +379,56 @@ fn qe_shape(shape: &'static str) -> Option<(&'static str, u32)> {
     })
 }
 
+// Opt-in A/B switches. No extra work on the ordinary single-token path.
+pub(crate) mod verify_fuse {
+    pub const T16: u8 = 1;
+    pub const SHARED: u8 = 2;
+    pub const QB: u8 = 4;
+    pub const OB: u8 = 8;
+    pub const ROUTE: u8 = 16;
+    pub const FIXED: u8 = 32;
+
+    macro_rules! widths {
+        ($prefix:literal) => {
+            [concat!($prefix, "_0"), concat!($prefix, "_2"), concat!($prefix, "_3"),
+             concat!($prefix, "_4"), concat!($prefix, "_5"), concat!($prefix, "_6"),
+             concat!($prefix, "_7"), concat!($prefix, "_8")]
+        };
+    }
+    pub const QUERIES: [&str; 8] = widths!("verify_qb");
+    pub const OUTPUT: [&str; 8] = widths!("verify_ob");
+    pub const GATE_UP: [&str; 8] = widths!("verify_shared");
+
+    pub fn projection(names: &[&'static str; 8], tokens: usize) -> &'static str {
+        debug_assert!((2..=8).contains(&tokens));
+        names[if enabled(FIXED) { tokens - 1 } else { 0 }]
+    }
+
+    fn parse(value: &str) -> u8 {
+        value.split(',').map(str::trim).fold(0, |mask, name| mask | match name {
+            "t16" => T16, "shared" => SHARED, "qb" => QB, "ob" => OB,
+            "route" => ROUTE, "fixed" => FIXED, "all" => T16 | SHARED | QB | OB | ROUTE | FIXED,
+            _ => 0,
+        })
+    }
+
+    pub fn enabled(bit: u8) -> bool {
+        static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MASK.get_or_init(|| parse(&std::env::var("DSX_VERIFY_FUSE").unwrap_or_default())) & bit != 0
+    }
+
+    #[test]
+    fn opt_in() {
+        assert_eq!(parse(""), 0);
+        assert_eq!(parse("off"), 0);
+        assert_eq!(parse("t16, qb,t16"), T16 | QB);
+        assert_eq!(parse("all"), parse("t16,shared,qb,ob,route,fixed"));
+    }
+}
+
 pub const KERNELS: &[&str] = &[
+    "verify_route",
+    "verify_r4_2", "verify_r4_3", "verify_r4_4", "verify_r4_5", "verify_r4_6", "verify_r4_7", "verify_r4_8",
     "ix_tc_parallel", "q8_ob_post_512", "q8_qb_rotate_256", "q8_shared_gu_256",
     "ix_tc","ix_gather","ix_vec","ix_shared","ix_max","ix_vec_max","ix_shared_max","ix_vec_gather","ix_shared_gather",
     "qe_oa_64_1",
@@ -448,6 +497,9 @@ impl<'m> GpuModel<'m> {
         let g = Gpu::new(ordinal)?;
         let mut k = HashMap::new();
         for &n in KERNELS {
+            k.insert(n, g.kernel(n)?);
+        }
+        for n in verify_fuse::QUERIES.into_iter().chain(verify_fuse::OUTPUT).chain(verify_fuse::GATE_UP) {
             k.insert(n, g.kernel(n)?);
         }
         prefill::load_optional_kernels(&g, &mut k)?;
@@ -1195,7 +1247,8 @@ impl<'m> GpuModel<'m> {
         self.gemv_t(&l.gate_w, x, self.tmp.ptr, t)?;
         let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +256
         // one token: top-k and publish in one launch (router_publish, below)
-        let fused = t == 1 && !self.skip_experts && self.pregate.is_none();
+        let batch_route = t > 1 && self.verify_t > 0 && c.n_experts <= 512 && c.top_k <= 8 && verify_fuse::enabled(verify_fuse::ROUTE);
+        let fused = (t == 1 || batch_route) && !self.skip_experts && self.pregate.is_none();
         if !fused {
             self.g.launch(self.k["router_topk"], (t as u32, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
         }
@@ -1226,7 +1279,12 @@ impl<'m> GpuModel<'m> {
         if deferred && vi > 0 {
             self.flag_wait(d0 + crate::handoff::XACK as u64, seq - 1)?;
         }
-        if fused {
+        if fused && batch_route {
+            self.g.launch(self.k["verify_route"], (1, 1, 1), 256, 0, &[
+                Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256),
+                Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)),
+                Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
+        } else if fused {
             self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
         } else {
             self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
@@ -1249,7 +1307,15 @@ impl<'m> GpuModel<'m> {
         let l = &self.layers[li];
         // one token, Q8_0 gate and up on the one-row-per-warp path: both dots and swiglu in one launch (gemv_q8r_gu)
         let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
-        if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
+        if t > 1 && self.verify_t > 0 && self.q8r4 && verify_fuse::enabled(verify_fuse::SHARED)
+            && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() && inter % 16 == 0
+            && l.sh_gate.cols == 5120 && l.sh_up.cols == 5120 && l.sh_gate.rows == inter && l.sh_up.rows == inter {
+            let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
+            let name = verify_fuse::projection(&verify_fuse::GATE_UP, t);
+            self.g.launch(self.k[name], ((inter / 8) as u32, 1, 1), 128, 0, &[
+                Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm),
+                Arg::I(inter as i32), Arg::F(c.swiglu_limit), Arg::I(t as i32)])?;
+        } else if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
             let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
             let (kernel,warps)=if self.shared_gu && l.sh_gate.cols==5120 && l.sh_up.cols==5120 {("q8_shared_gu_256",8)} else {("gemv_q8r_gu",4)};
             self.g.launch(self.k[kernel], ((inter as u32).div_ceil(warps), 1, 1), warps*32, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
@@ -2004,6 +2070,11 @@ impl<'m> GpuModel<'m> {
                 return self.g.launch(self.k[name], ((n as u32).div_ceil(threads / 32),1,1), threads, 0,
                     &[Arg::P(wp),Arg::P(x),Arg::P(y),Arg::P(sp)]);
             }
+        }
+        if kname == "gemv_q8r4" && self.verify_t > 0 && verify_fuse::enabled(verify_fuse::FIXED) {
+            let name = ["verify_r4_2", "verify_r4_3", "verify_r4_4", "verify_r4_5", "verify_r4_6", "verify_r4_7", "verify_r4_8"][t - 2];
+            return self.g.launch(self.k[name], ((n / 16) as u32, 1, 1), 128, 0, &[
+                Arg::P(wp), Arg::P(x), Arg::P(y), Arg::I(cols), Arg::I(ldx as i32), Arg::I(ldy as i32), Arg::P(sp)]);
         }
         let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
         self.g.launch(
