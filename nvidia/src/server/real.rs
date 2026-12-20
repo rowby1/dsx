@@ -1244,7 +1244,9 @@ fn decode_tokens(
                 raw = gm.step(tok)?;
                 if let Some((dg, ctl)) = spec.as_deref_mut() {
                     ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
-                    ctl.note_conf(crate::spec::top_prob(&raw));
+                    if ctl.needs_top_prob() {
+                        ctl.note_conf(crate::spec::top_prob(&raw));
+                    }
                     dg.observe(&*gm, gm.pos - 1)?;
                 }
                 steps += 1;
@@ -1299,8 +1301,10 @@ fn decode_tokens(
             gm.keep(1 + kept)?;
             if let Some((dg, ctl)) = spec.as_deref_mut() {
                 dg.observe_span(&*gm, p0, 0, kept + 1)?;
-                for v in &lv[..=kept] {
-                    ctl.note_conf(crate::spec::top_prob(v));
+                if ctl.needs_top_prob() {
+                    for v in &lv[..=kept] {
+                        ctl.note_conf(crate::spec::top_prob(v));
+                    }
                 }
                 ctl.note_pass(l, j, dms, tv.elapsed().as_secs_f64() * 1e3);
                 ctl.note_cut(&conf, l, j);
