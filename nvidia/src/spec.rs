@@ -438,6 +438,14 @@ impl SpecControl {
         }
     }
 
+    /// A text verifier advanced the target without a DSpark proposal.
+    /// Normalize CPU picks by all evaluated rows, including rejected ones.
+    pub fn note_external_rows(&mut self, rows: usize) {
+        if let Some(load) = self.copy_probe.as_mut().and_then(|p| p.load.as_mut()) {
+            load.rows = rows;
+        }
+    }
+
     pub fn enable_copy_probes(&mut self, budget: bool) {
         self.copy_probe = Some(CopyProbe { budget, ..CopyProbe::default() });
     }
@@ -699,6 +707,20 @@ mod tests {
         assert_eq!(load.acceptance[2], 0.95);
         c.note_pass(5, 1, 8.0, 75.0);
         assert_eq!(c.choose(5), 0);
+    }
+
+    #[test]
+    fn text_rows_normalize_routes_without_training_neural_acceptance() {
+        let mut c = super::SpecControl::new(5);
+        c.enable_load_control();
+        c.begin(&[]);
+        c.note_routes(|| 100);
+        c.note_external_rows(6);
+        c.note_routes(|| 220);
+        let load = c.copy_probe.as_ref().unwrap().load.as_ref().unwrap();
+        assert_eq!(load.picks, Some(20.0));
+        assert!(load.acceptance.iter().all(|p| *p == 0.95));
+        assert_eq!(c.passes, 0);
     }
 
     #[test]

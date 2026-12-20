@@ -6,7 +6,8 @@ checkpoint. It is **off unless given**.
 ## Text proposals without draft weights
 
 On the NVIDIA server omit `--dspark` and set either or both flags.
-Both default to off. Combining text proposals with DSpark is an error.
+Both default to off. Combining text proposals with DSpark requires
+`DSX_SPEC_ROUTE=1` (see below).
 These modes require the GGUF expert worker, a prefill chunk of at least
 eight tokens and no loop. Image requests use ordinary decoding.
 
@@ -34,6 +35,31 @@ token kernels may differ numerically. Sampling can also consume random
 draws in a different order. A fixed seed does not guarantee identical text.
 Use `RUST_LOG=info,dsx::server::real=debug` for per-source request totals including
 passes, offered tokens, kept tokens and elapsed verification time in ms.
+
+## Dynamic routing on the NVIDIA server
+
+Set `DSX_SPEC_ROUTE=1` alongside the desired proposal sources. For example,
+enable `DSX_PROMPT_LOOKUP=1 DSX_SUFFIX_DECODING=1` for both CPU indices,
+then optionally add `--dspark DIR` for neural fallback. No source is
+implicitly loaded by this switch. It overrides `DSX_DSPARK_WINDOW` with
+the load controller and uses `dspark-route-control.json` for its state.
+
+* At each step, estimate the committed tokens per millisecond of each
+  available text prefix (3–5 tokens). Conditional acceptance estimates
+  are separate per source. A rejection updates only the tested prefix.
+* The cost model uses CPU expert selections per evaluated row, recent
+  ordinary step time and measured verification times. The initial prices
+  are calibrated on 1214 T16 with dual RTX 3090. A margin above the plain
+  rate accounts for the slower adaptation when one pass spans many tokens.
+  Text timing and acceptance estimates reset for each request.
+* Only if no text prefix clears this margin can the DSpark load controller
+  request a neural block. Otherwise the server takes an ordinary step
+  when neither route pays. This is a cascade, not parallel drafting.
+  DSpark observes all committed tokens but learns neural acceptance only
+  on its own proposals. Its weights still occupy device memory when idle.
+
+Debug logs report text and neural counts separately. The throughput
+benefit depends on CPU routing and repetition. Benchmark before enabling.
 
 ## Download
 

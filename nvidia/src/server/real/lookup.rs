@@ -88,6 +88,7 @@ mod tests {
 pub(super) struct Sources {
     pub prompt: bool,
     pub suffix: bool,
+    pub dynamic: bool,
 }
 
 impl Sources {
@@ -125,9 +126,14 @@ impl<'a> TextDraft<'a> {
     }
 
     // Give direct prompt copies priority. Issue at most one target pass.
-    pub fn propose(&self, room: usize) -> Option<(usize, Vec<u32>)> {
+    pub fn propose(&self, room: usize, route: Option<&super::route::Route>) -> Option<(usize, Vec<u32>)> {
         let room = room.min(5);
-        if let Some(d) = self.prompt.as_ref().and_then(|p| p.propose(room)) {
+        let prompt = self.prompt.as_ref().and_then(|p| p.propose(room));
+        if let Some(route) = route {
+            let suffix = self.suffix.as_ref().and_then(|s| s.propose(room));
+            return route.choose(prompt, suffix.as_deref());
+        }
+        if let Some(d) = prompt {
             return Some((0, d.to_vec()));
         }
         self.suffix.as_ref()?.propose(room).map(|d| (1, d))
@@ -151,9 +157,9 @@ impl<'a> TextDraft<'a> {
 
 #[test]
 fn combined_prefers_prompt_and_falls_back_to_output() {
-    let mut t = TextDraft::new(Sources { prompt: true, suffix: true }, &[1,2,3,4,5,6,7,8,9,10,11]);
+    let mut t = TextDraft::new(Sources { prompt: true, suffix: true, dynamic: false }, &[1,2,3,4,5,6,7,8,9,10,11]);
     for i in 1..=5 { t.observe(i); }
-    assert_eq!(t.propose(7), Some((0, vec![6,7,8,9,10])));
+    assert_eq!(t.propose(7, None), Some((0, vec![6,7,8,9,10])));
     for _ in 0..10 { t.observe(42); }
-    assert_eq!(t.propose(4), Some((1, vec![42; 4])));
+    assert_eq!(t.propose(4, None), Some((1, vec![42; 4])));
 }

@@ -20,6 +20,7 @@
 //! through `gm.step` to the cached sequence.
 
 mod lookup;
+mod route;
 mod speculative;
 mod suffix;
 
@@ -121,9 +122,14 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     let dspark_dir = args.dspark.as_deref();
     let lookup = lookup::Sources {
         prompt: std::env::var("DSX_PROMPT_LOOKUP").as_deref() == Ok("1"),
+        dynamic: dynamic_route(),
         suffix: std::env::var("DSX_SUFFIX_DECODING").as_deref() == Ok("1"),
     };
-    anyhow::ensure!(!lookup.enabled() || dspark_dir.is_none(), "choose either text proposals or --dspark");
+    anyhow::ensure!(!lookup.enabled() || dspark_dir.is_none() || lookup.dynamic,
+        "combining text proposals and --dspark requires DSX_SPEC_ROUTE=1");
+    if lookup.dynamic {
+        tracing::info!("dynamic proposal routing enabled");
+    }
     let dspark_need = match dspark_dir.map(crate::gpumodel::DsparkGpu::estimate_bytes) {
         Some(Ok(b)) => Some(b),
         Some(Err(e)) => {
@@ -158,7 +164,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
                 tracing::info!(event = "dspark", gpu = dg.ordinal, gb = dg.bytes as f64 / 1e9, reserved_gb = need_gb, block = dg.block, "speculative decoding on (per token by measured gain)");
                 let mut ctl = crate::spec::SpecControl::new(dg.block);
                 let policy = dspark_windows();
-                if policy == "load" {
+                if policy == "load" || policy == "route" {
                     ctl.enable_load_control();
                     tracing::info!("DSpark CPU load control enabled");
                 } else if matches!(policy.as_str(), "copy" | "budget") {
@@ -1124,7 +1130,12 @@ fn multi_request(
     Ok((fin, stats))
 }
 
+fn dynamic_route() -> bool {
+    std::env::var("DSX_SPEC_ROUTE").as_deref() == Ok("1")
+}
+
 fn dspark_windows() -> String {
+    if dynamic_route() { return "route".into(); }
     std::env::var("DSX_DSPARK_WINDOW").unwrap_or_default()
 }
 
@@ -1133,6 +1144,7 @@ fn spec_state_path(dir: &std::path::Path) -> std::path::PathBuf {
     let file = match dspark_windows().as_str() {
         "copy" => "dspark-copy-control.json",
         "load" => "dspark-load-control.json",
+        "route" => "dspark-route-control.json",
         "budget" => "dspark-budget-control.json",
         "1" => "dspark-window-control.json",
         _ => "dspark-control.json",
@@ -1157,7 +1169,7 @@ fn save_spec_state(dg: &crate::gpumodel::DsparkGpu, ctl: &crate::spec::SpecContr
     }
 }
 
-/// Decode with plain steps, DSpark or prompt lookup. Both deterministic sources
+/// Decode with plain steps, DSpark or text proposals. All deterministic sources
 /// use the same target sampling and rewind. Push only committed tokens.
 /// Returns how it finished, the raw logits after the last token, and how many tokens went through the model.
 #[allow(clippy::too_many_arguments)]
@@ -1177,6 +1189,8 @@ fn decode_tokens(
     if let Some((_, ctl)) = spec.as_deref_mut() {
         ctl.begin(prompt);
     }
+    let mut route = (lookup.dynamic && spec_ok && lookup.enabled()).then(route::Route::default);
+    let mut spark_stats = (0usize, 0usize, 0usize, 0.0, 0.0);
     let mut lookup = (lookup.enabled() && spec_ok).then(|| lookup::TextDraft::new(lookup, prompt));
     let mut fin = Finish::Length;
     let mut raw = logits;
@@ -1218,8 +1232,13 @@ fn decode_tokens(
         }
         // draft length by measured gain (0 = a plain step); room for the drafts within max_new and the context
         let room = (max_new - emitted).min(gm.max_ctx().saturating_sub(gm.pos + 2)).min(crate::handoff::MAXT - 1);
+        let text = lookup.as_mut().and_then(|index| {
+            index.observe(tok);
+            index.propose(room, route.as_ref())
+        });
+        // Only pay for a neural block when neither cheap source won.
         let want = match spec.as_deref_mut() {
-            Some((_, ctl)) if gm.pos > 0 && spec_ok => ctl.choose(room),
+            Some((_, ctl)) if gm.pos > 0 && spec_ok && text.is_none() => ctl.choose(room),
             _ => 0,
         };
         let drafted = match (want, spec.as_deref_mut()) {
@@ -1254,12 +1273,9 @@ fn decode_tokens(
             let l = l.max(1).min(d.len().min(want));
             (d, c, dms, l)
         });
-        let text = lookup.as_mut().and_then(|index| {
-            index.observe(tok);
-            index.propose(room)
-        });
         let proposal = text.as_ref().map(|(_, d)| d.as_slice())
             .or_else(|| drafted.as_ref().map(|(d, _, _, len)| &d[..*len]));
+        let picks = route.as_ref().map(|_| gm.cpu_picks().1);
         let Some(d) = proposal else {
             let ts = Instant::now();
             raw = gm.step(tok)?;
@@ -1270,6 +1286,9 @@ fn decode_tokens(
                 }
                 dg.observe(&*gm, gm.pos - 1)?;
                 dg.idle(gm, false)?;
+            }
+            if let (Some(policy), Some(before)) = (&mut route, picks) {
+                policy.plain(ts.elapsed().as_secs_f64() * 1e3, gm.cpu_picks().1.wrapping_sub(before));
             }
             steps += 1;
             push(tok, gm.pos);
@@ -1287,7 +1306,7 @@ fn decode_tokens(
                 index.observe(dt);
             }
         }
-        if let (Some((dg, ctl)), Some((_, conf, dms, l))) = (spec.as_deref_mut(), drafted.as_ref()) {
+        if let Some((dg, ctl)) = spec.as_deref_mut() {
             for &dt in &d[..kept] {
                 ctl.note_token(dt);
             }
@@ -1297,12 +1316,26 @@ fn decode_tokens(
                     ctl.note_conf(crate::spec::top_prob(v));
                 }
             }
-            ctl.note_pass(*l, pass.accepted, *dms, tv.elapsed().as_secs_f64() * 1e3);
-            ctl.note_cut(conf, *l, pass.accepted);
+            if let Some((_, conf, dms, l)) = drafted.as_ref() {
+                let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
+                ctl.note_pass(*l, pass.accepted, *dms, verify_ms);
+                ctl.note_cut(conf, *l, pass.accepted);
+                spark_stats.0 += 1;
+                spark_stats.1 += *l;
+                spark_stats.2 += kept;
+                spark_stats.3 += *dms;
+                spark_stats.4 += verify_ms;
+            } else {
+                ctl.note_external_rows(1 + d.len());
+            }
         }
         gm.after_pass(1 + kept)?;
         if let Some((dg, _)) = spec.as_deref_mut() {
             dg.maintain(&*gm)?;
+        }
+        if let (Some(policy), Some(before)) = (&mut route, picks) {
+            policy.verified(text.as_ref().map(|(src, _)| *src), d.len(), pass.accepted,
+                tv.elapsed().as_secs_f64() * 1e3, gm.cpu_picks().1.wrapping_sub(before));
         }
         steps += 1 + kept;
         push(tok, gm.pos);
@@ -1323,6 +1356,8 @@ fn decode_tokens(
         dg.idle(gm, true)?;
     }
     if let Some((dg, ctl)) = spec.as_deref() {
+        tracing::debug!(passes = spark_stats.0, offered = spark_stats.1, kept = spark_stats.2,
+            draft_ms = spark_stats.3, verify_ms = spark_stats.4, "neural proposals");
         save_spec_state(dg, ctl);
     }
     Ok((fin, raw, steps))
