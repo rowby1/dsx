@@ -28,6 +28,8 @@ pub fn lookup(ctx: &[u32], k: usize) -> Vec<u32> {
 struct CopyProbe {
     cooldown: usize,
     losses: usize,
+    budget: bool,
+    excess_steps: f64,
 }
 
 impl CopyProbe {
@@ -42,10 +44,17 @@ impl CopyProbe {
     fn observe(&mut self, accepted: usize, cost: f64, plain: f64) {
         if cost < (accepted + 1) as f64 * plain {
             self.losses = 0;
+            self.excess_steps = 0.0;
         } else {
             self.losses += 1;
+            if self.budget && plain > 0.0 {
+                self.excess_steps += cost / plain - (accepted + 1) as f64;
+            }
             if accepted == 0 || self.losses >= 2 {
-                self.cooldown = 64;
+                // Amortize recent excess cost over plain steps at 2%,
+                // with a finite retry interval if expert placement improves.
+                self.cooldown = (self.excess_steps * 50.0).ceil().clamp(64.0, 256.0) as usize;
+                self.excess_steps = 0.0;
                 self.losses = 0;
             }
         }
@@ -196,7 +205,7 @@ impl SpecControl {
     /// A request starts: its prompt's trigrams are what the answer may copy
     pub fn begin(&mut self, prompt: &[u32]) {
         if let Some(probe) = &mut self.copy_probe {
-            *probe = CopyProbe::default();
+            *probe = CopyProbe { budget: probe.budget, ..CopyProbe::default() };
         }
         self.seen3.clear();
         for w in prompt.windows(3) {
@@ -338,8 +347,8 @@ impl SpecControl {
         self.window_samples.is_some() || self.copy_probe.is_some()
     }
 
-    pub fn enable_copy_probes(&mut self) {
-        self.copy_probe = Some(CopyProbe::default());
+    pub fn enable_copy_probes(&mut self, budget: bool) {
+        self.copy_probe = Some(CopyProbe { budget, ..CopyProbe::default() });
     }
 
     /// Opt in to selecting the prefix after seeing the whole confidence vector.
@@ -558,10 +567,31 @@ pub fn top_prob(logits: &[f32]) -> f64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn copy_budget_caps_losses_and_resets_debt() {
+        let mut c = super::SpecControl::new(5);
+        c.enable_copy_probes(true);
+        c.begin(&[]);
+        c.copy_run = 12;
+        c.step_ms = 20.0;
+        c.note_pass(5, 3, 10.0, 110.0);
+        c.note_pass(5, 5, 10.0, 90.0);
+        c.note_pass(5, 4, 10.0, 110.0);
+        c.note_pass(5, 4, 10.0, 110.0);
+        for _ in 0..100 {
+            assert_eq!(c.choose(5), 0);
+        }
+        assert_eq!(c.choose(5), 5);
+        c.note_pass(5, 0, 10.0, 300.0);
+        assert_eq!(c.copy_probe.as_ref().unwrap().cooldown, 256);
+        c.begin(&[]);
+        assert_eq!(c.copy_probe.as_ref().unwrap().cooldown, 0);
+    }
+
+    #[test]
     fn copy_probes_respect_bounds_losses_and_request_reset() {
         let mut c = super::SpecControl::new(5);
         assert!(c.needs_top_prob());
-        c.enable_copy_probes();
+        c.enable_copy_probes(false);
         assert!(!c.needs_top_prob());
         c.copy_run = 11;
         assert_eq!(c.choose(5), 0);
