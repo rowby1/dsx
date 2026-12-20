@@ -114,6 +114,16 @@ timing disabled. The pool shares a packed list of routed tokens and
 retains scratch space up to the largest active workload seen. Verification
 still waits for all CPU results in their original layer.
 
+`DSX_DSPARK_WINDOW=budget` uses the same sustained-copy gate but lets
+a costly miss delay the next probe longer. The controller sums excess
+time across consecutive losses in units of plain steps. After an empty
+miss or two losses it waits 50 decisions per excess step, clamped to
+64–256 decisions. This targets about 2% retry overhead before clamping,
+without guaranteeing a latency bound. A win clears the debt. Each new
+request starts with a fresh cooldown. Persistent state is separate in
+`dspark-budget-control.json`. This policy trades verification opportunities
+for fewer costly retries on requests with many CPU experts.
+
 ## Knobs for development
 
 | | |

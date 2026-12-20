@@ -142,10 +142,11 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
                 gm.capture_hidden(&dg.targets.clone())?;
                 tracing::info!(event = "dspark", gpu = dg.ordinal, gb = dg.bytes as f64 / 1e9, reserved_gb = need_gb, block = dg.block, "speculative decoding on (per token by measured gain)");
                 let mut ctl = crate::spec::SpecControl::new(dg.block);
-                if dspark_windows() == "copy" {
-                    ctl.enable_copy_probes();
+                let policy = dspark_windows();
+                if matches!(policy.as_str(), "copy" | "budget") {
+                    ctl.enable_copy_probes(policy == "budget");
                     tracing::info!("DSpark sustained copy probes enabled");
-                } else if dspark_windows() == "1" {
+                } else if policy == "1" {
                     ctl.enable_windows();
                     tracing::info!("DSpark adaptive verification windows enabled");
                 }
@@ -1112,6 +1113,7 @@ fn dspark_windows() -> String {
 fn spec_state_path(dir: &std::path::Path) -> std::path::PathBuf {
     let file = match dspark_windows().as_str() {
         "copy" => "dspark-copy-control.json",
+        "budget" => "dspark-budget-control.json",
         "1" => "dspark-window-control.json",
         _ => "dspark-control.json",
     };
