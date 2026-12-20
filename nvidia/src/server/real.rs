@@ -1220,6 +1220,7 @@ fn decode_tokens(
                 (_, Some((dg, ctl))) => {
                     // The window policy prices the whole round, including a backlog
                     // after a plain stretch. Preserve the original timer otherwise.
+                    dg.activate(gm)?;
                     let start = ctl.price_catch_up().then(Instant::now);
                     if let Err(e) = dg.catch_up(&*gm, gm.pos - 1) {
                         tracing::debug!(error = %e, "draft catch-up");
@@ -1255,6 +1256,7 @@ fn decode_tokens(
                         ctl.note_conf(crate::spec::top_prob(&raw));
                     }
                     dg.observe(&*gm, gm.pos - 1)?;
+                    dg.idle(gm, false)?;
                 }
                 steps += 1;
                 push(tok, gm.pos);
@@ -1331,6 +1333,9 @@ fn decode_tokens(
                 break;
             }
         }
+    if let Some((dg, _)) = spec.as_deref_mut() {
+        dg.idle(gm, true)?;
+    }
     if let Some((dg, ctl)) = spec.as_deref() {
         save_spec_state(dg, ctl);
     }
