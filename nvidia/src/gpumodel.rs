@@ -791,7 +791,7 @@ impl<'m> GpuModel<'m> {
         if draft > 0 {
             let want = std::env::var("DSX_DSPARK_GPU").ok().and_then(|v| v.trim().parse::<i32>().ok());
             // on an aux GPU the stack also needs a copy of the main head, its own kernel module and scratch
-            let aux_need = if dspark::recycling() {
+            let aux_need = if dspark::share_head() {
                 draft + (256 << 20)
             } else {
                 draft + gm.head.buf.bytes + gm.head.scale.as_ref().map_or(0, |s| s.bytes) + (512 << 20)
