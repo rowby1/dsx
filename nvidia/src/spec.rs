@@ -22,10 +22,81 @@ pub fn lookup(ctx: &[u32], k: usize) -> Vec<u32> {
 }
 
 
+/// Request-local load estimate. Picks count routed slots, including deferred
+/// ones, not distinct weights. Multi-token passes report all verified rows.
+#[derive(Clone, Debug, Default)]
+struct RouteLoad {
+    last: Option<u64>,
+    picks: Option<f64>,
+    rows: usize,
+    plain_ms: Option<f64>,
+    acceptance: Vec<f64>,
+    cost_scale: Option<f64>,
+}
+
+impl RouteLoad {
+    fn sample(&mut self, count: u64) {
+        if let Some(prev) = self.last.replace(count) {
+            let picks = count.wrapping_sub(prev) as f64 / self.rows.max(1) as f64;
+            Self::smooth(&mut self.picks, picks, if self.rows > 1 { 0.5 } else { 0.2 });
+        }
+        self.rows = 1;
+    }
+
+    fn smooth(value: &mut Option<f64>, sample: f64, weight: f64) {
+        let old = value.unwrap_or(sample);
+        *value = Some(old + weight * (sample - old));
+    }
+
+    // Dual 3090 / 1214 T16 replay priors (ms): fixed draft and target work,
+    // per-row GPU work and ~0.2 ms per routed host slot after reuse.
+    fn prior(&self, len: usize) -> f64 {
+        36.0 + 6.0 * len as f64 + 0.2 * self.picks.unwrap_or_default() * (len + 1) as f64
+    }
+
+    fn observe(&mut self, len: usize, accepted: usize, cost: f64) {
+        self.rows = len + 1;
+        let scale = (cost / self.prior(len)).clamp(0.65, 1.8);
+        Self::smooth(&mut self.cost_scale, scale, 0.2);
+        // Only the first rejected position and its predecessors were tested.
+        for (i, p) in self.acceptance.iter_mut().enumerate().take(len.min(accepted + 1)) {
+            SpecControl::ema(p, if i < accepted { 1.0 } else { 0.0 }, 0.25);
+        }
+    }
+
+    fn best(&self, room: usize, confidence: Option<&[f32]>) -> usize {
+        let (Some(plain), Some(_)) = (self.plain_ms, self.picks) else { return 0 };
+        // Require a margin before launching. Once drafted we must verify at
+        // least one row, so maximize the rate among nonempty prefixes.
+        let mut rate = if confidence.is_some() { 0.0 } else { 1.04 / plain };
+        let (mut best, mut survival, mut tokens) = (0, 1.0, 1.0);
+        for (i, &p) in self.acceptance.iter().take(room).enumerate() {
+            let hit = match confidence.and_then(|c| c.get(i)) {
+                // Confidence is not calibrated for sustained copying. Give
+                // a low score one vote against four from recent acceptance.
+                Some(&c) if c.is_finite() => {
+                    let score = 1.0 / (1.0 + (-f64::from(c)).exp());
+                    p + 0.2 * (score.min(p) - p)
+                }
+                _ => p,
+            };
+            survival *= hit;
+            tokens += survival;
+            let next = tokens / (self.prior(i + 1) * self.cost_scale.unwrap_or(1.0));
+            if next > rate {
+                rate = next;
+                best = i + 1;
+            }
+        }
+        best
+    }
+}
+
 /// A separate experiment for sustained repetition. Consecutive passes
 /// amortize the first ring catch-up. Recheck after the routing mix changes.
 #[derive(Clone, Debug, Default)]
 struct CopyProbe {
+    load: Option<RouteLoad>,
     cooldown: usize,
     losses: usize,
     budget: bool,
@@ -38,7 +109,13 @@ impl CopyProbe {
             self.cooldown -= 1;
             return 0;
         }
-        if repeated >= 12 && room >= 4 { room } else { 0 }
+        if repeated < 12 {
+            return 0;
+        }
+        if let Some(load) = &self.load {
+            return load.best(room, None);
+        }
+        if room >= 4 { room } else { 0 }
     }
 
     fn observe(&mut self, accepted: usize, cost: f64, plain: f64) {
@@ -205,7 +282,11 @@ impl SpecControl {
     /// A request starts: its prompt's trigrams are what the answer may copy
     pub fn begin(&mut self, prompt: &[u32]) {
         if let Some(probe) = &mut self.copy_probe {
-            *probe = CopyProbe { budget: probe.budget, ..CopyProbe::default() };
+            let load = probe.load.as_ref().map(|_| RouteLoad {
+                acceptance: vec![0.95; self.max],
+                ..RouteLoad::default()
+            });
+            *probe = CopyProbe { load, budget: probe.budget, ..CopyProbe::default() };
         }
         self.seen3.clear();
         for w in prompt.windows(3) {
@@ -347,6 +428,16 @@ impl SpecControl {
         self.window_samples.is_some() || self.copy_probe.is_some()
     }
 
+    pub fn enable_load_control(&mut self) {
+        self.copy_probe = Some(CopyProbe { load: Some(RouteLoad::default()), budget: true, ..CopyProbe::default() });
+    }
+
+    pub fn note_routes(&mut self, cpu_picks: impl FnOnce() -> u64) {
+        if let Some(load) = self.copy_probe.as_mut().and_then(|p| p.load.as_mut()) {
+            load.sample(cpu_picks());
+        }
+    }
+
     pub fn enable_copy_probes(&mut self, budget: bool) {
         self.copy_probe = Some(CopyProbe { budget, ..CopyProbe::default() });
     }
@@ -428,6 +519,9 @@ impl SpecControl {
     }
 
     pub fn note_step(&mut self, ms: f64) {
+        if let Some(load) = self.copy_probe.as_mut().and_then(|p| p.load.as_mut()) {
+            RouteLoad::smooth(&mut load.plain_ms, ms, 0.1);
+        }
         Self::ema(&mut self.step_ms, ms, 0.1);
         if self.turn_copying {
             self.since_paid += 1;
@@ -449,7 +543,10 @@ impl SpecControl {
     /// tokens per verify ms (the draft itself is already spent; 0 = a plain step). Cuts drafts that would mostly be
     /// rejected, so a pass verifies fewer wasted tokens.
     pub fn cut(&self, conf: &[f32], l: usize) -> usize {
-        if self.copy_probe.is_some() {
+        if let Some(probe) = &self.copy_probe {
+            if let Some(load) = &probe.load {
+                return load.best(l, Some(conf)).max(1).min(l);
+            }
             return l.min(self.max);
         }
         // DSX_DSPARK_CUT=0: verify every chosen draft (for A/B comparisons)
@@ -513,7 +610,12 @@ impl SpecControl {
     /// a pass drafted `l` (taking `draft_ms`), verified them in `verify_ms`, accepted `j`
     pub fn note_pass(&mut self, l: usize, j: usize, draft_ms: f64, verify_ms: f64) {
         if let Some(probe) = &mut self.copy_probe {
-            probe.observe(j, draft_ms + verify_ms, self.step_ms);
+            let mut plain = self.step_ms;
+            if let Some(load) = &mut probe.load {
+                load.observe(l, j, draft_ms + verify_ms);
+                plain = load.plain_ms.unwrap_or(plain);
+            }
+            probe.observe(j, draft_ms + verify_ms, plain);
         }
         if let Some(samples) = &mut self.window_samples {
             samples[l] = samples[l].saturating_add(1);
@@ -566,6 +668,57 @@ pub fn top_prob(logits: &[f32]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn load_control_uses_recent_routes_and_resets_between_requests() {
+        let mut c = super::SpecControl::new(5);
+        c.note_routes(|| panic!("default path must not poll counters"));
+        c.enable_load_control();
+        c.begin(&[]);
+        c.copy_run = 12;
+        c.note_routes(|| 5000);
+        c.note_step(22.0);
+        c.note_routes(|| 5110);
+        assert_eq!(c.choose(5), 0);
+        c.begin(&[]);
+        c.copy_run = 12;
+        assert_eq!(c.choose(5), 0);
+        c.note_routes(|| 6000);
+        c.note_step(22.0);
+        c.note_routes(|| 6010);
+        assert_eq!(c.choose(5), 5);
+        assert_eq!(c.choose(3), 3);
+        assert_eq!(c.choose(0), 0);
+        assert_eq!(c.cut(&[10.0, 10.0, -10.0, 10.0, 10.0], 5), 5);
+        assert_eq!(c.cut(&[-10.0; 5], 5), 3);
+        assert_eq!(c.cut(&[], 0), 0);
+        c.note_pass(5, 1, 8.0, 75.0);
+        c.note_routes(|| 6130);
+        let load = c.copy_probe.as_ref().unwrap().load.as_ref().unwrap();
+        assert_eq!(load.picks, Some(15.0));
+        assert!(load.acceptance[1] < load.acceptance[2]);
+        assert_eq!(load.acceptance[2], 0.95);
+        c.note_pass(5, 1, 8.0, 75.0);
+        assert_eq!(c.choose(5), 0);
+    }
+
+    #[test]
+    fn load_length_follows_accepted_prefixes() {
+        let mut load = super::RouteLoad {
+            acceptance: vec![0.95; 5],
+            picks: Some(10.0),
+            plain_ms: Some(25.0),
+            ..Default::default()
+        };
+        assert_eq!(load.best(5, None), 5);
+        for _ in 0..8 {
+            load.observe(5, 3, 78.0);
+        }
+        assert_eq!(load.best(5, None), 3);
+        assert_eq!(load.best(2, Some(&[-100.0, 0.0])), 2);
+        load.picks = Some(125.0);
+        assert_eq!(load.best(5, None), 0);
+    }
+
     #[test]
     fn copy_budget_caps_losses_and_resets_debt() {
         let mut c = super::SpecControl::new(5);

@@ -145,7 +145,10 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
                 tracing::info!(event = "dspark", gpu = dg.ordinal, gb = dg.bytes as f64 / 1e9, reserved_gb = need_gb, block = dg.block, "speculative decoding on (per token by measured gain)");
                 let mut ctl = crate::spec::SpecControl::new(dg.block);
                 let policy = dspark_windows();
-                if matches!(policy.as_str(), "copy" | "budget") {
+                if policy == "load" {
+                    ctl.enable_load_control();
+                    tracing::info!("DSpark CPU load control enabled");
+                } else if matches!(policy.as_str(), "copy" | "budget") {
                     ctl.enable_copy_probes(policy == "budget");
                     tracing::info!("DSpark sustained copy probes enabled");
                 } else if policy == "1" {
@@ -1128,6 +1131,7 @@ fn dspark_windows() -> String {
 fn spec_state_path(dir: &std::path::Path) -> std::path::PathBuf {
     let file = match dspark_windows().as_str() {
         "copy" => "dspark-copy-control.json",
+        "load" => "dspark-load-control.json",
         "budget" => "dspark-budget-control.json",
         "1" => "dspark-window-control.json",
         _ => "dspark-control.json",
@@ -1181,6 +1185,7 @@ fn decode_tokens(
         let mut wall: Option<(Instant, usize)> = None;
         while emitted < max_new {
             if let Some((_, ctl)) = spec.as_deref_mut() {
+                ctl.note_routes(|| gm.cpu_picks().1);
                 let now = Instant::now();
                 if let Some((t, e)) = wall {
                     ctl.note_wall(emitted - e, (now - t).as_secs_f64() * 1e3);

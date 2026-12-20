@@ -124,6 +124,29 @@ request starts with a fresh cooldown. Persistent state is separate in
 `dspark-budget-control.json`. This policy trades verification opportunities
 for fewer costly retries on requests with many CPU experts.
 
+### Experimental load-aware copying
+
+Set `DSX_DSPARK_WINDOW=load` alongside `--dspark` to enable this policy.
+It keeps the draft weights resident even when it chooses plain decoding.
+The controller reads the existing CPU pick counter once per decision.
+A multi-row pass divides the change by all verified rows, including rejected
+drafts. This estimates routed host slots per token, including deferred work.
+It cannot predict the exact number of distinct experts in the next pass.
+
+After 12 repeated trigrams, score every available draft prefix against
+the recent plain step time. Expected tokens are one plus the sum of prefix
+survival probabilities. Start each request with 95% conditional acceptance
+per position and update only through the first rejection. The initial cost
+in ms for length L and recent load P is 36 + 6L + 0.2P(L+1), a heuristic
+from dual 3090 1214 T16 measurements. Scale it by observed round costs,
+including catch-up. Require 4% predicted headroom before drafting. After
+drafting, give a lower confidence sigmoid 20% weight against recent
+acceptance and verify the best nonempty prefix. The budget cooldown still applies to losses.
+
+Request-local estimates reset even when the regular DSpark history is restored
+from `dspark-load-control.json`. This policy does not change routing or
+the acceptance test. Its priors may be unsuitable for other hosts.
+
 ## Knobs for development
 
 | | |
