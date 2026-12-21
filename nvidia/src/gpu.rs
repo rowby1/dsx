@@ -433,6 +433,15 @@ impl Gpu {
         unsafe { check(cu::cuMemcpyPeerAsync(dst, to.ctx, src, from.ctx, bytes, self.stream), "cuMemcpyPeerAsync") }
     }
 
+    /// The parallel stream waits for `ready` (recorded on `peer`), then copies from `peer` into this GPU.
+    pub(crate) fn par_read_after(&self, ready: Event, peer: &Gpu, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        self.bind();
+        unsafe {
+            check(cu::cuStreamWaitEvent(self.par, ready.0, 0), "parallel peer wait")?;
+            check(cu::cuMemcpyPeerAsync(dst, self.ctx, src, peer.ctx, bytes, self.par), "parallel peer copy")
+        }
+    }
+
     /// Probe the exact stream and directions used by prefill. Undo only access we enabled.
     pub(crate) fn probe_peer(&self, peer: &Gpu, auto: bool) -> Result<()> {
         let mut enabled = Vec::new();

@@ -112,6 +112,22 @@ fewer experts and must retain at least 256 MiB of expert capacity. Explicit
 expert budgets are preserved. If startup checks or scratch allocation fail,
 attention stays on the main GPU. Errors during execution propagate normally.
 
+### Decode on two GPUs
+
+Single-token decode can hand part of its dense work to the auxiliary GPU. These
+switches are off when unset. `auto` enables a feature on confirmed NVLink, `1`
+also allows other verified links and `0` disables it. They share the startup
+probe above, so `DSX_P2P=0` disables them too. Each one copies its weights to
+the auxiliary GPU after expert placement and needs that memory to be free; with
+automatic budgets, raise the headroom with a more negative `--aux-gb`. A feature
+that cannot start logs why and stays off.
+
+| Environment variable | Work on the auxiliary GPU | Size override | Numerics |
+|---|---|---|---|
+| `DSX_DECODE_PEER_QB` | The last 24 of the 64 Q-B heads | `DSX_DECODE_PEER_QB_HEADS` (1-63) | Bit-identical |
+
+The main GPU keeps the KV cache, the indexer and sparse attention.
+
 ## Prefill checkpoint
 
 The [October 25 profile](../bench/results/2026-10-25-prefill/README.md) measures about 1,008 tok/s for fresh 8K prompts

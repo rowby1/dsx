@@ -9,6 +9,7 @@ use crate::numerics::{round_bf16, silu};
 use anyhow::{Context, Result, bail};
 
 mod balance;
+mod decode_peer;
 mod dspark;
 mod looped;
 mod prefill;
@@ -233,6 +234,8 @@ pub struct GpuModel<'m> {
     qb_rope: bool,
     /// one token: the sublayers' closing hc_post inside o_b's GEMV and combine_post (DSX_FUSE4=1; off by default)
     fuse4: bool,
+    /// one token: Q-B heads split with the peer GPU (DSX_DECODE_PEER_QB; off by default)
+    decode_query: Option<decode_peer::DecodeQuery>,
     post_attn_done: bool,
     post_ffn_done: bool,
     warned_nan: bool,
@@ -684,6 +687,7 @@ impl<'m> GpuModel<'m> {
             qb_rope: std::env::var("DSX_QB_ROPE").is_ok_and(|v| v == "1"),
             // window 34: 36.05 -> 36.03 tok/s teacher-forced (no gain): opt-in
             fuse4: std::env::var("DSX_FUSE4").is_ok_and(|v| v == "1"),
+            decode_query: None,
             post_attn_done: false,
             post_ffn_done: false,
             warned_nan: false,
@@ -1164,6 +1168,17 @@ impl<'m> GpuModel<'m> {
         }
         // the loop's extra visits go through the CPU worker's handoff (DSX_SYNC_MOE and HF checkpoints have none)
         anyhow::ensure!(gm.lp.is_none() || gm.worker.is_some(), "--loop needs the CPU expert worker (a GGUF export, DSX_SYNC_MOE unset)");
+        // decode splits take memory left on the peer after expert placement
+        if let [aux] = gm.aux.as_slice() {
+            let link = prefill::peer_auto::PeerLink::shared(&gm.g, &aux.g);
+            if decode_peer::requested(link, "DSX_DECODE_PEER_QB") {
+                match decode_peer::DecodeQuery::new(&gm) {
+                    Ok(q) => gm.decode_query = Some(q),
+                    Err(e) => eprintln!("DSX_DECODE_PEER_QB: off ({e})"),
+                }
+            }
+            gm.g.bind();
+        }
         Ok(gm)
     }
 
@@ -2210,6 +2225,7 @@ impl<'m> GpuModel<'m> {
         }
         // q_b's RoPE in the GEMV's epilogue (gemv_q8r1_rope) when q_b is the one-row-per-warp Q8_0 one
         let qb = &l.q_b;
+        let mut query_done = None;
         // off by default (DSX_QB_ROPE=1): on sm_86 its rotation differs from rope by 1 ulp in ~700 of 4096 values
         // (bench/qb_rope.cu on the 3090; exact on the 5090), and window 35's adapt-0 KL moved 0.160876 -> 0.170395
         let rotate = self.q8_qb_rotate && (qb.rows, qb.cols, hd, c.rope_dim) == (32768, 1280, 512, 64);
@@ -2217,7 +2233,23 @@ impl<'m> GpuModel<'m> {
             let (wp, sp, _) = qb.ptrs(0);
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
             let (kernel, warps) = if rotate { ("gemv_q8r1_rope_256", 8) } else { ("gemv_q8r1_rope", 4) };
-            self.g.launch(self.k[kernel], (qb.rows as u32 / warps, 1, 1), 32 * warps, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(qb.rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
+            // the peer runs the same fused kernel on its heads (bit-identical per row)
+            let rows = match self.decode_query.as_ref() {
+                Some(dq) => {
+                    dq.launch(self, li, compressed, Some((kernel, warps)))?;
+                    query_done = Some(dq.done);
+                    dq.main_rows()
+                }
+                None => qb.rows,
+            };
+            self.g.launch(self.k[kernel], (rows as u32 / warps, 1, 1), 32 * warps, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
+        } else if let Some(dq) = self.decode_query.as_ref().filter(|_| lora.is_none()) {
+            // the peer's heads run on its parallel stream; the same GEMV and RoPE per head as below
+            dq.launch(self, li, compressed, None)?;
+            let rows = dq.main_rows();
+            self.gemv_rows(&l.q_b, 0, rows, self.qr.ptr, self.q.ptr)?;
+            self.rope(self.q.ptr, rows / hd, hd, compressed, t, false)?;
+            query_done = Some(dq.done);
         } else {
             self.gemv(&l.q_b, self.qr.ptr, self.q.ptr)?;
             if let Some(lo) = &lora {
@@ -2285,6 +2317,9 @@ impl<'m> GpuModel<'m> {
             std::mem::swap(&mut self.g.stream, &mut self.g.par);
             self.g.record_par(self.attn_join)?;
             self.g.wait(self.attn_join, false)?;
+        }
+        if let Some(done) = query_done {
+            self.g.wait(done, false)?;
         }
         self.ev(li, 13)?;
         let l = &self.layers[li];

@@ -245,7 +245,7 @@ fn index_partition_bounds() {
     }
 }
 
-mod peer_auto;
+pub(super) mod peer_auto;
 mod peer_attention;
 
 struct PeerEvents {
@@ -267,7 +267,8 @@ impl PeerPlan {
         let c = &m.cfg;
         // Both halves must use the same arithmetic when comparing scores.
         let can_index = main.nofma == g1.nofma && (c.idx_heads, c.idx_dim) == (32, 128);
-        let link = peer_auto::PeerLink::probe(main, g1);
+        // probed once per process: decode splits reuse the same decision
+        let link = peer_auto::PeerLink::shared(main, g1);
         let (peer, index_peer) = match link {
             Some(link) => peer_auto::setup(main, g1, link, can_balance, can_index && first),
             None => (None, None),

@@ -87,6 +87,19 @@ impl PeerLink {
         Some(Self { mode, nvlink: nvlink(main, aux) })
     }
 
+    /// The decision for this pair, probed once per process so prefill and decode share it.
+    pub(crate) fn shared(main: &Gpu, aux: &Gpu) -> Option<Self> {
+        static LINKS: std::sync::Mutex<Vec<((i32, i32), Option<PeerLink>)>> = std::sync::Mutex::new(Vec::new());
+        let key = (main.ordinal, aux.ordinal);
+        let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, link)) = links.iter().find(|(k, _)| *k == key) {
+            return link;
+        }
+        let link = Self::probe(main, aux);
+        links.push((key, link));
+        link
+    }
+
     /// Unset or `auto` follows confirmed NVLink. `1` also allows other verified links.
     pub(crate) fn allows(&self, feature: &str) -> bool {
         Mode::read(feature).enabled(self.nvlink == Some(true))
