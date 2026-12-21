@@ -30,7 +30,7 @@ pub(super) struct IndexTile {
     pub k: usize,
     pub bs: usize,
     pub candidates: usize,
-    /// score with prefill_indexer_score_bf16 (its launch shape and six arguments)
+    /// score with prefill_indexer_score_bf16 (its launch shape and eight arguments)
     pub bf16: bool,
 }
 
@@ -44,9 +44,10 @@ impl IndexTile {
 
     fn score(&self, g: &Gpu, kernel: Kernel, rows: usize) -> Result<()> {
         if self.bf16 {
-            return g.launch(kernel, ((self.n_max as u32).div_ceil(64), rows as u32, 1), 128, 0, &[
+            let qb = score_queries();
+            return g.launch(kernel, ((self.n_max as u32).div_ceil(64), rows.div_ceil(qb) as u32, 1), 128, 0, &[
                 Arg::P(self.q), Arg::P(self.keys), Arg::P(self.weights), Arg::P(self.scores),
-                Arg::P(self.ns), Arg::I(self.n_max as i32),
+                Arg::P(self.ns), Arg::I(self.n_max as i32), Arg::I(rows as i32), Arg::I(qb as i32),
             ]);
         }
         g.launch(kernel, ((self.n_max as u32).div_ceil(8), rows as u32, 1), 256, 0, &[
@@ -187,4 +188,11 @@ fn peer_index_matches_single_gpu() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// queries per block of prefill_indexer_score_bf16 (DSX_INDEXER_SCORE_Q, 1..=4, default 4): each key tile is loaded
+/// once for that many queries; the scores are the same for any value
+fn score_queries() -> usize {
+    static Q: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| std::env::var("DSX_INDEXER_SCORE_Q").ok().and_then(|v| v.parse().ok()).filter(|q| (1..=4).contains(q)).unwrap_or(4))
 }
