@@ -492,8 +492,8 @@ extern "C" __global__ void sparse_attn_merge(const float *part, int S, const flo
 // decode (T = 1): sparse_attn_merge, then the inverse RoPE on each head's last rd dims at `pos` (rope with inverse = 1)
 // and fake FP8 per 32 values (fake_fp8), in one launch, bit-identical to the three: thread tid holds dims 2 tid, 2 tid + 1
 // (a RoPE pair when 2 tid >= hd - rd), and 16 threads hold a fake-FP8 block of 32. Grid (1, H), block hd / 2 (= 256).
-extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const float *sinks, float *o, int H, int hd,
-                                                const float *freqs, int rd, int pos) {
+__device__ __forceinline__ void merge_rf_body(const float *part, int S, const float *sinks, float *o, int H, int hd,
+                                              const float *freqs, int rd, int pos, float *o2, int h0) {
   int h = blockIdx.y, tid = threadIdx.x;
   const float *p0 = part + (size_t)h * (hd + 2);
   size_t zs = (size_t)H * (hd + 2);
@@ -527,8 +527,31 @@ extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const 
   amax = fmaxf(amax, 1e-4f);
   float sc = pow2_ceil(amax / 448.f);
   float *oh = o + (size_t)h * hd;
-  oh[2 * tid] = e4m3_round(fminf(fmaxf(x0 / sc, -448.f), 448.f)) * sc;
-  oh[2 * tid + 1] = e4m3_round(fminf(fmaxf(x1 / sc, -448.f), 448.f)) * sc;
+  float y0 = e4m3_round(fminf(fmaxf(x0 / sc, -448.f), 448.f)) * sc, y1 = e4m3_round(fminf(fmaxf(x1 / sc, -448.f), 448.f)) * sc;
+  oh[2 * tid] = y0;
+  oh[2 * tid + 1] = y1;
+  if (o2 && h >= h0) *(float2 *)(o2 + (size_t)(h - h0) * hd + 2 * tid) = make_float2(y0, y1);
+}
+extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const float *sinks, float *o, int H, int hd,
+                                                const float *freqs, int rd, int pos) {
+  merge_rf_body(part, S, sinks, o, H, hd, freqs, rd, pos, nullptr, 0);
+}
+// decode O TP: also write heads [h0, H) to the peer GPU's buffer o2, and once every block's rows are out, the last
+// block sets the peer's flag to seq (the peer's stream waits on it). counter is zeroed again by that block.
+extern "C" __global__ void sparse_attn_merge_rf_tp(const float *part, int S, const float *sinks, float *o, int H, int hd,
+                                                   const float *freqs, int rd, int pos, float *o2, int h0,
+                                                   unsigned *counter, unsigned *flag, unsigned seq) {
+  merge_rf_body(part, S, sinks, o, H, hd, freqs, rd, pos, o2, h0);
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned old = atomicAdd(counter, 1u);
+    if (old == gridDim.y - 1) {
+      *counter = 0;
+      __threadfence_system();
+      *(volatile unsigned *)flag = seq;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- attention (prefill, tensor cores)
@@ -2131,11 +2154,12 @@ extern "C" __global__ void hc_reduce_finish(const float *part, float *mixes, int
 // arithmetic in the same order, so outputs are bit-identical to gemv_q8r (bench/q8h_gemv.cu has the U > 1 variants).
 template <int TT, int U, int WARPS = 4, bool POST=false>
 __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
-                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d, float *h=nullptr, const float *mix=nullptr) {
+                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d, float *h=nullptr, const float *mix=nullptr, int ldq=0) {
   int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
-  const int8_t *qr = qs + (size_t)r * k;
-  const __half *dr = d + (size_t)r * (k / 32);
+  const int ld = ldq ? ldq : k;
+  const int8_t *qr = qs + (size_t)r * ld;
+  const __half *dr = d + (size_t)r * (ld / 32);
   float acc[TT] = {0};
   for (int i0 = lane * 16; i0 < k; i0 += U * 512) {
     int4 raw[U];
@@ -3023,4 +3047,30 @@ extern "C" __global__ void q8_shared_gu_256(const int8_t *__restrict__ gq, const
     float uv = fminf(fmaxf(u, -lim), lim);
     h[r] = bf16r(gv / (1.f + expf(-gv)) * uv * 1.f);
   }
+}
+
+// ---- decode O-projection TP (gpumodel/decode_attn.rs): the main GPU keeps O-A groups [0, 8 - G) and O-B input columns
+// [0, mk); the peer GPU computes groups [8 - G, 8) and columns [mk, 8192), mk = (8 - G) * 1024.
+// O-A for `rows` rows of 1024-row groups, the same per-row arithmetic as qe_oa_64_1. grid rows / 2, block 64.
+extern "C" __global__ void qe_oa_rows_64_1(const int8_t *qs, const float *x, float *y, const __half *d, int rows) { gemv_q8g_body<true,2>(qs,x,y,rows,4096,1024,4096,d); }
+// main GPU: O-B over input columns [0, k) of the 8192-wide rows. grid 320, block 512.
+extern "C" __global__ void q8_ob_part_512(const int8_t *q, const float *x, float *y, const __half *d, int k) {
+  gemv_q8h_body<1,4,16>(q,x,y,5120,k,1,k,5120,d,nullptr,nullptr,8192);
+}
+// peer GPU: O-B over its compacted columns (5120 x k), written straight into the main GPU's buffer.
+extern "C" __global__ void q8_ob_cols_512(const int8_t *q, const float *x, float *y, const __half *d, int k) {
+  gemv_q8h_body<1,4,16>(q,x,y,5120,k,1,k,5120,d);
+}
+// main GPU: a += peer partial, then the attention half's hc_post (as q8_ob_post_512's epilogue). grid ceil(d/256).
+extern "C" __global__ void ob_add_post(float *a, const float *peer, float *h, const float *m, int d) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= d) return;
+  float s = a[i] + peer[i];
+  a[i] = s;
+  hc_post_elem(h, i, d, m, s);
+}
+// dst[r][0, n) = src[r][c0, c0 + n) in bytes. grid (ceil(n / 256), rows), block 256.
+extern "C" __global__ void copy_cols_u8(uint8_t *dst, const uint8_t *src, int src_ld, int dst_ld, int c0, int n) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+  if (c < n) dst[(size_t)r * dst_ld + c] = src[(size_t)r * src_ld + c0 + c];
 }

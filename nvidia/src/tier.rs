@@ -391,7 +391,15 @@ impl Tier {
     /// work off a late GPU; handing it back to the CPU by recent use would undo that).
     #[inline]
     pub fn rests(&self, l: usize, e: usize) -> bool {
-        let now = self.t0.elapsed().as_secs() as u32;
+        self.rests_at(self.rest_clock(), l, e)
+    }
+
+    /// the clock `rests_at` compares against (read it once for a scan over many experts)
+    pub fn rest_clock(&self) -> u32 {
+        self.t0.elapsed().as_secs() as u32
+    }
+
+    pub fn rests_at(&self, now: u32, l: usize, e: usize) -> bool {
         self.moved.get(l * self.ne + e).is_some_and(|x| matches!(x.load(Ordering::Relaxed), t if t > 0 && now.saturating_sub(t) < REST_SECS))
     }
 

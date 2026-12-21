@@ -441,6 +441,12 @@ impl Gpu {
         }
     }
 
+    /// Peer-to-local copy on the parallel stream (after whatever that stream already waits for).
+    pub(crate) fn par_copy_from(&self, peer: &Gpu, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuMemcpyPeerAsync(dst, self.ctx, src, peer.ctx, bytes, self.par), "parallel peer copy") }
+    }
+
     /// Probe the exact stream and directions used by prefill. Undo only access we enabled.
     pub(crate) fn probe_peer(&self, peer: &Gpu, auto: bool) -> Result<()> {
         let mut enabled = Vec::new();
@@ -701,6 +707,19 @@ impl Gpu {
         unsafe { check(cu::cuStreamWriteValue32_v2(self.stream, addr, value, 0), "cuStreamWriteValue32") }
     }
 
+    /// par-stream variants of `wait_value` / `write_value` (cross-GPU flags in device memory)
+    pub fn wait_value_par(&self, addr: u64, value: u32) -> Result<()> {
+        unsafe {
+            check(
+                cu::cuStreamWaitValue32_v2(self.par, addr, value, cu::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32),
+                "cuStreamWaitValue32",
+            )
+        }
+    }
+    pub fn write_value_par(&self, addr: u64, value: u32) -> Result<()> {
+        unsafe { check(cu::cuStreamWriteValue32_v2(self.par, addr, value, 0), "cuStreamWriteValue32") }
+    }
+
     pub fn launch(&self, k: Kernel, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         self.launch_on(self.stream, k, grid, block, smem, args)
     }
@@ -716,6 +735,11 @@ impl Gpu {
             check(cu::cuEventRecord(e.0, self.stream), "cuEventRecord")?;
             check(cu::cuStreamWaitEvent(self.par, e.0, 0), "cuStreamWaitEvent")
         }
+    }
+
+    /// the par stream waits for `e` (recorded on any stream, any GPU)
+    pub fn par_wait(&self, e: Event) -> Result<()> {
+        unsafe { check(cu::cuStreamWaitEvent(self.par, e.0, 0), "cuStreamWaitEvent") }
     }
 
     /// join: record `e` on the par stream (the main stream waits for it with `wait(e, false)`)

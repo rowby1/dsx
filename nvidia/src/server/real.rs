@@ -1145,6 +1145,12 @@ fn multi_request(
     Ok((fin, stats))
 }
 
+/// DSX_SPEC_FORCE=N (lab): draft and verify N DSpark candidates at every plain position
+fn spec_force() -> usize {
+    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DSX_SPEC_FORCE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 fn dynamic_route() -> bool {
     std::env::var("DSX_SPEC_ROUTE").as_deref() == Ok("1")
 }
@@ -1206,6 +1212,7 @@ fn decode_tokens(
     }
     let mut route = (lookup.dynamic && spec_ok && lookup.enabled()).then(route::Route::default);
     let mut spark_stats = (0usize, 0usize, 0usize, 0.0, 0.0);
+    let mut catch_ms = 0f64;
     let mut lookup = (lookup.enabled() && spec_ok).then(|| lookup::TextDraft::new(lookup, prompt));
     let mut fin = Finish::Length;
     let mut raw = logits;
@@ -1215,6 +1222,11 @@ fn decode_tokens(
     let mut emitted = 0usize;
     // end-to-end accounting for SpecControl::note_wall: tokens and wall time between loop turns
     let mut wall: Option<(Instant, usize)> = None;
+    let loop_t0 = Instant::now();
+    if let Some(h) = gm.hostprof.as_mut() { *h = [0.0; 7]; }
+    let cpu0 = (gm.cpu_busy_s(), gm.cpu_split_s(), gm.cpu_picks());
+    let scan0 = gm.scanprof;
+    let mut step_wall = 0f64;
     while emitted < max_new {
         if let Some((_, ctl)) = spec.as_deref_mut() {
             ctl.note_routes(|| gm.cpu_picks().1);
@@ -1252,7 +1264,9 @@ fn decode_tokens(
             index.propose(room, route.as_ref())
         });
         // Only pay for a neural block when neither cheap source won.
+        let force = spec_force();
         let want = match spec.as_deref_mut() {
+            Some(_) if force > 0 && gm.pos > 0 && spec_ok && text.is_none() => force.min(room),
             Some((_, ctl)) if gm.pos > 0 && spec_ok && text.is_none() => ctl.choose(room),
             _ => 0,
         };
@@ -1263,9 +1277,11 @@ fn decode_tokens(
                 // after a plain stretch. Preserve the original timer otherwise.
                 dg.activate(gm)?;
                 let start = ctl.price_catch_up().then(Instant::now);
+                let tc = Instant::now();
                 if let Err(e) = dg.catch_up(&*gm, gm.pos - 1) {
                     tracing::debug!(error = %e, "draft catch-up");
                 }
+                catch_ms += tc.elapsed().as_secs_f64() * 1e3;
                 let td0 = start.unwrap_or_else(Instant::now);
                 match dg.draft(&*gm, gm.pos - 1, tok) {
                     Ok((d, c)) => Some((d, c, td0.elapsed().as_secs_f64() * 1e3)),
@@ -1282,6 +1298,7 @@ fn decode_tokens(
         // is always followed by its verify pass as before
         let drafted = drafted.map(|(d, c, dms)| {
             let l = match spec.as_deref() {
+                Some(_) if force > 0 => d.len().min(want),
                 Some((_, ctl)) => ctl.cut(&c, d.len().min(want)),
                 None => 0,
             };
@@ -1294,6 +1311,7 @@ fn decode_tokens(
         let Some(d) = proposal else {
             let ts = Instant::now();
             raw = gm.step(tok)?;
+            step_wall += ts.elapsed().as_secs_f64();
             if let Some((dg, ctl)) = spec.as_deref_mut() {
                 ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
                 if ctl.needs_top_prob() {
@@ -1371,9 +1389,21 @@ fn decode_tokens(
         dg.idle(gm, true)?;
     }
     if let Some((dg, ctl)) = spec.as_deref() {
-        tracing::debug!(passes = spark_stats.0, offered = spark_stats.1, kept = spark_stats.2,
-            draft_ms = spark_stats.3, verify_ms = spark_stats.4, "neural proposals");
+        tracing::info!(passes = spark_stats.0, offered = spark_stats.1, kept = spark_stats.2,
+            draft_ms = spark_stats.3, verify_ms = spark_stats.4, catch_ms, "neural proposals");
         save_spec_state(dg, ctl);
+    }
+    if let Some(h) = gm.hostprof {
+        let n = h[0].max(1.0);
+        let total = loop_t0.elapsed().as_secs_f64();
+        tracing::info!("HOSTPROF steps={} loop_ms_per_step={:.3} step_ms={:.3} enqueue_ms={:.3} sync_ms={:.3} post_ms={:.3} outside_ms={:.3}",
+            h[0], total * 1e3 / n, step_wall * 1e3 / n, h[1] * 1e3 / n, h[2] * 1e3 / n, h[3] * 1e3 / n, (total - step_wall) * 1e3 / n);
+        let (b1, s1, p1) = (gm.cpu_busy_s(), gm.cpu_split_s(), gm.cpu_picks());
+        tracing::info!("HOSTSCAN cand_ms={:.3} victims_ms={:.3} swaps_ms={:.3}", (gm.scanprof[0] - scan0[0]) * 1e3 / n, (gm.scanprof[1] - scan0[1]) * 1e3 / n, (gm.scanprof[2] - scan0[2]) * 1e3 / n);
+        tracing::info!("HOSTENGRAM wait1_ms={:.3} wait2_ms={:.3} cold_rows={:.2}", h[4] * 1e3 / n, h[5] * 1e3 / n, h[6] / n);
+        tracing::info!("HOSTCPU busy_ms={:.3} idle_ms={:.3} prep_ms={:.3} forward_ms={:.3} cpu_picks_per_step={:.2} picks_per_step={:.2}",
+            (b1 - cpu0.0) * 1e3 / n, (s1[0] - cpu0.1[0]) * 1e3 / n, (s1[1] - cpu0.1[1]) * 1e3 / n, (s1[2] - cpu0.1[2]) * 1e3 / n,
+            (p1.1 - cpu0.2.1) as f64 / n, (p1.0 - cpu0.2.0) as f64 / n);
     }
     Ok((fin, raw, steps))
 }

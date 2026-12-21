@@ -314,7 +314,7 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
 
 fn main() {
     if std::env::args().any(|a| a == "small") {
-        small_bench(if std::env::args().any(|a| a == "quick") { 24 } else { 64 }, &mut Rng(0x2545f4914f6cdd1d));
+        small_bench(std::env::var("CPUB_NEXP").ok().and_then(|v| v.parse().ok()).unwrap_or(if std::env::args().any(|a| a == "quick") { 24 } else { 64 }), &mut Rng(0x2545f4914f6cdd1d));
         return;
     }
     if std::env::args().any(|a| a == "t16k") {

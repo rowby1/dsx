@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 
 mod balance;
 mod decode_query;
+mod decode_attn;
+mod decode_head;
 mod dspark;
 mod looped;
 mod prefill;
@@ -187,6 +189,8 @@ pub struct GpuModel<'m> {
     parallel_tail: bool,
     ob_post: bool,
     decode_query: Option<decode_query::DecodeQuery>,
+    decode_attn: Option<decode_attn::DecodeAttn>,
+    decode_head: Option<decode_head::DecodeHead>,
     qb_rotate: bool,
     shared_gu: bool,
     fast_host: Option<crate::gpu::HostBuf>,
@@ -284,6 +288,10 @@ pub struct GpuModel<'m> {
     /// DSX_EVPROF=1: timed events per decode layer on the main GPU ([layer][EV_N]) and each aux GPU; ms sums per stage
     ev0: Vec<crate::gpu::Event>,
     pub evprof: Option<std::collections::BTreeMap<&'static str, f64>>,
+    /// DSX_HOSTPROF=1: [steps, enqueue s, sync wait s, post-sync host s]
+    pub hostprof: Option<[f64; 7]>,
+    /// DSX_HOSTPROF: adapt_select seconds [candidates, victims, swaps]
+    pub scanprof: [f64; 3],
     spin_wait: bool,
     /// DSX_PROF=1: seconds per section (synchronizing after each), summed over steps
     pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
@@ -431,6 +439,7 @@ pub(crate) mod verify_fuse {
 pub const KERNELS: &[&str] = &[
     "verify_route",
     "verify_r4_2", "verify_r4_3", "verify_r4_4", "verify_r4_5", "verify_r4_6", "verify_r4_7", "verify_r4_8",
+    "qe_oa_rows_64_1", "q8_ob_part_512", "ob_add_post", "sparse_attn_merge_rf_tp",
     "ix_tc_parallel", "q8_ob_post_512", "q8_qb_rotate_256", "q8_shared_gu_256",
     "ix_tc","ix_gather","ix_vec","ix_shared","ix_max","ix_vec_max","ix_shared_max","ix_vec_gather","ix_shared_gather",
     "qe_oa_64_1",
@@ -668,6 +677,8 @@ impl<'m> GpuModel<'m> {
             parallel_tail: std::env::var("DSX_INDEXER_PARALLEL_TAIL").is_ok_and(|v| v == "1"),
             ob_post: std::env::var("DSX_Q8_OB_POST").is_ok_and(|v| v == "1"),
             decode_query: None,
+            decode_attn: None,
+            decode_head: None,
             qb_rotate: std::env::var("DSX_Q8_QB_ROTATE").is_ok_and(|v| v == "1"),
             shared_gu: std::env::var("DSX_Q8_SHARED_GU").is_ok_and(|v| v == "1"),
             ix_mode: std::env::var("LC_SCORE").ok().and_then(|v|v.parse().ok()).unwrap_or(0usize).min(5),
@@ -762,6 +773,8 @@ impl<'m> GpuModel<'m> {
             n_routed: [0; 3],
             ev0: vec![],
             evprof: None,
+            hostprof: std::env::var_os("DSX_HOSTPROF").map(|_| [0.0; 7]),
+            scanprof: [0.0; 3],
             spin_wait: std::env::var_os("DSX_SPIN_WAIT").is_some(),
             prof: std::env::var_os("DSX_PROF").map(|_| Default::default()),
             lp: None,
@@ -772,7 +785,7 @@ impl<'m> GpuModel<'m> {
         let mut gm = gm;
         if m.engram.is_some() && std::env::var("DSX_ENGRAM_PERSIST").is_ok_and(|v| v == "1") {
             let out = gm.eng_host.as_mut_slice::<f32>();
-            gm.eng_gather = Some(crate::engram_gather::EngramGather::new(m, out, gm.prof.is_some())?);
+            gm.eng_gather = Some(crate::engram_gather::EngramGather::new(m, out, gm.prof.is_some() || gm.hostprof.is_some())?);
             eprintln!("engram: rows gathered by persistent threads (layer 1's first)");
         }
         // the loop adapter's visits decide the prefill cone, so it comes first; its buffers, like prefill's, before the
@@ -1193,6 +1206,18 @@ impl<'m> GpuModel<'m> {
                 gm.decode_query = Some(decode_query::DecodeQuery::new(&gm, heads)?);
             }
         }
+        if let Ok(value) = std::env::var("DSX_DECODE_HEAD_SPLIT") {
+            let percent = value.parse::<usize>()?;
+            if percent != 0 {
+                gm.decode_head = Some(decode_head::DecodeHead::new(&gm, percent)?);
+            }
+        }
+        if let Ok(value) = std::env::var("DSX_DECODE_O_GROUPS") {
+            let groups = value.parse::<usize>()?;
+            if groups != 0 {
+                gm.decode_attn = Some(decode_attn::DecodeAttn::new(&gm, groups)?);
+            }
+        }
         Ok(gm)
     }
 
@@ -1470,6 +1495,7 @@ impl<'m> GpuModel<'m> {
     fn adapt_select(&mut self, accepted: usize) -> Result<()> {
         let ne = self.m.cfg.n_experts;
         let (Some(w), Some(arena)) = (self.worker.as_ref(), self.arena) else { return Ok(()) };
+        let ts0 = std::time::Instant::now();
         // replacements in flight on any store, tiering's included
         let pending: std::collections::HashSet<(usize, usize)> =
             self.exp0.iter().flat_map(|s| s.pending()).chain(self.aux.iter().flat_map(|a| a.exp.pending())).collect();
@@ -1505,28 +1531,37 @@ impl<'m> GpuModel<'m> {
         }
         cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         cand.truncate(room * 4);
+        self.scanprof[0] += ts0.elapsed().as_secs_f64();
+        let ts1 = std::time::Instant::now();
         // per store: residents by quant types, coldest last (popped first)
         type Victims = std::collections::HashMap<(crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>>;
         let mut demand = self.layer_demand.as_deref_mut().filter(|_| stores.len() == 2);
         if let Some(scores) = &mut demand {
             scores.fill([0.; 2]);
         }
+        let rest_now = tier.map_or(0, |t| t.rest_clock());
         let mut victims: Vec<Victims> = stores
             .iter()
             .enumerate()
             .map(|(device, (_, s))| {
                 let mut v: Victims = Default::default();
-                for (vl, ve) in s.residents() {
+                // one list per type pair, found by a linear search (one or two pairs in practice)
+                let mut lists: Vec<((crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>)> = vec![];
+                for ((vl, ve), ty) in s.residents_typed() {
                     let score = sc(vl, ve);
                     if let Some(scores) = &mut demand {
                         scores[vl][device] += score;
                     }
                     // an expert tiering exchanged in to take work off a late GPU stays while it rests
-                    if tier.is_some_and(|t| t.rests(vl, ve)) {
+                    if tier.is_some_and(|t| t.rests_at(rest_now, vl, ve)) {
                         continue;
                     }
-                    v.entry(s.types(vl, ve).unwrap()).or_default().push((score, vl, ve));
+                    match lists.iter_mut().find(|(k, _)| *k == ty) {
+                        Some((_, list)) => list.push((score, vl, ve)),
+                        None => lists.push((ty, vec![(score, vl, ve)])),
+                    }
                 }
+                v.extend(lists);
                 for x in v.values_mut() {
                     if self.fast_scan && x.len()>room {
                         x.select_nth_unstable_by(room,|a,b|a.0.total_cmp(&b.0));
@@ -1537,6 +1572,8 @@ impl<'m> GpuModel<'m> {
                 v
             })
             .collect();
+        self.scanprof[1] += ts1.elapsed().as_secs_f64();
+        let ts2 = std::time::Instant::now();
         let mut started = 0;
         for &(v, l, e) in cand.iter() {
             if started == room {
@@ -1582,6 +1619,7 @@ impl<'m> GpuModel<'m> {
                 t.note_adaptive_swap();
             }
         }
+        self.scanprof[2] += ts2.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -1924,6 +1962,16 @@ impl<'m> GpuModel<'m> {
             }
             if li + 1 < self.m.cfg.n_layers {
                 *acc.entry("7 combine -> next layer").or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 7], self.ev0[(li + 1) * EV_N])? as f64;
+            }
+        }
+        if let Some(da) = self.decode_attn.as_ref().filter(|d| !d.ev.is_empty()) {
+            let h = &self.aux[0].g;
+            for li in 0..self.m.cfg.n_layers {
+                for k in 0..decode_attn::EV_TP - 1 {
+                    *acc.entry(decode_attn::EV_TP_NAMES[k]).or_insert(0f64) += h.elapsed_ms(da.ev[li * decode_attn::EV_TP + k], da.ev[li * decode_attn::EV_TP + k + 1])? as f64;
+                }
+                *acc.entry("tp: main local o").or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 14], self.ev0[li * EV_N + 15])? as f64;
+                *acc.entry("tp: main wait peer + post").or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 15], self.ev0[li * EV_N + 10])? as f64;
             }
         }
         // aux GPUs: summed over all of them
@@ -2350,7 +2398,11 @@ impl<'m> GpuModel<'m> {
             self.g.launch(self.k["sparse_attn_tile"], (1, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(self.q.ptr), Arg::P(l.window.ptr), Arg::P(self.tokp.ptr), Arg::I(w as i32), Arg::P(comp_ptr), Arg::P(self.comp_idx.ptr), Arg::I(n_comp_rows as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
             self.ev(li, 14)?;
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
-            self.g.launch(self.k["sparse_attn_merge_rf"], (1, nh as u32, 1), (hd / 2) as u32, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
+            match self.decode_attn.as_ref().filter(|_| l.o_a.q8r && self.fuse2) {
+                // O TP: the merge also pushes the peer's heads and releases the peer
+                Some(da) => da.merge(self, li, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?,
+                None => self.g.launch(self.k["sparse_attn_merge_rf"], (1, nh as u32, 1), (hd / 2) as u32, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?,
+            }
         } else {
             self.sparse_attn_small(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows, l.sinks.ptr, self.o.ptr)?;
             self.ev(li, 14)?;
@@ -2364,6 +2416,21 @@ impl<'m> GpuModel<'m> {
         let gsz = nh * hd / c.o_groups;
         // wo_a's bf16 rounding inside the GEMV (gemv_q8g_bf) when it is the Q8_0 one
         let rounded = l.o_a.q8r && self.fuse2 && lora.is_none();
+        if let Some(da) = self.decode_attn.as_ref().filter(|_| rounded && fuse3) {
+            // O TP: the peer started on its groups from the merge
+            let mk = da.main_rows;
+            let (wp, sp, _) = l.o_a.ptrs(0);
+            self.g.launch(self.k["qe_oa_rows_64_1"], ((mk / 2) as u32, 1, 1), 64, 0, &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::P(sp), Arg::I(mk as i32)])?;
+            let (wp, sp, _) = l.o_b.ptrs(0);
+            self.g.launch(self.k["q8_ob_part_512"], (320, 1, 1), 512, 0, &[Arg::P(wp), Arg::P(self.r.ptr), Arg::P(self.a.ptr), Arg::P(sp), Arg::I(mk as i32)])?;
+            self.ev(li, 15)?;
+            self.hc_join_main()?;
+            let da = self.decode_attn.as_ref().unwrap();
+            da.join(&self.g)?;
+            self.g.launch(self.k["ob_add_post"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.a.ptr), Arg::P(da.ob_peer.ptr), Arg::P(self.h.ptr), Arg::P(self.mix_a.ptr), Arg::I(d as i32)])?;
+            self.post_attn_done = true;
+            return Ok(());
+        }
         if let Some((name, threads)) = qe_shape("oa").filter(|_| rounded && c.o_groups == 8 && c.o_lora == 1024 && gsz == 4096) {
             let (wp, sp, _) = l.o_a.ptrs(0);
             self.g.launch(self.k[name], (8192 / (threads/32),1,1), threads, 0,
@@ -2709,6 +2776,7 @@ impl<'m> GpuModel<'m> {
         self.tier_sample = (self.tier.is_some() && self.tier_tokens % crate::tier::SAMPLE_EVERY == 0)
             .then_some((self.tier_tokens / crate::tier::SAMPLE_EVERY) as usize % self.m.cfg.n_layers);
         let r = self.step_inner(token).and_then(|()| {
+            let t_q = t_step.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
             if self.adapt > 0 && early {
                 self.adapt_step(1)?;
@@ -2722,6 +2790,7 @@ impl<'m> GpuModel<'m> {
                 self.g.sync()?;
                 y.to_vec()
             } else { self.g.download::<f32>(self.logits.ptr, self.m.cfg.vocab)? };
+            let t_s = t_step.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
             if self.adapt > 0 || self.tier_swap {
                 self.adapt_commit()?;
@@ -2739,6 +2808,12 @@ impl<'m> GpuModel<'m> {
                 }
             }
             self.adapt_s += t.elapsed().as_secs_f64();
+            if let Some(h) = self.hostprof.as_mut() {
+                h[0] += 1.0;
+                h[1] += t_q;
+                h[2] += t_s - t_q;
+                h[3] += t_step.elapsed().as_secs_f64() - t_s;
+            }
             Ok(l)
         });
         if let Ok(l) = &r {
@@ -2867,6 +2942,12 @@ impl<'m> GpuModel<'m> {
                 if let Some(eg) = &self.eng_gather {
                     let tpe = std::time::Instant::now();
                     eg.wait(eidx)?;
+                    if let Some(h) = self.hostprof.as_mut() {
+                        h[4 + eidx.min(1)] += tpe.elapsed().as_secs_f64();
+                        if eidx + 1 == c.engram_layers.len() {
+                            h[6] += eg.stats(eidx).0 as f64;
+                        }
+                    }
                     if let Some(p) = self.prof.as_mut() {
                         *p.entry("host: engram join wait").or_default() += tpe.elapsed().as_secs_f64();
                         let (cold, t) = eg.stats(eidx);
@@ -2944,7 +3025,15 @@ impl<'m> GpuModel<'m> {
         }
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
         self.hc_pre_norm(&self.mix_f, &self.out_norm, false)?;
-        self.gemv(&self.head, self.x.ptr, self.logits.ptr)?;
+        match self.decode_head.as_ref() {
+            Some(dh) if self.lp.is_none() => {
+                // the peer's rows first, then the main GPU's; logits are complete once the main stream waited `done`
+                dh.launch(self, self.x.ptr, self.logits.ptr)?;
+                self.gemv_rows_t(&self.head, 0, dh.main_rows, self.x.ptr, self.logits.ptr, 1)?;
+                self.g.wait(dh.done, false)?;
+            }
+            _ => self.gemv(&self.head, self.x.ptr, self.logits.ptr)?,
+        }
         self.pos += 1;
         self.seq_base += self.n_visits() as u32;
         if let Some(p) = self.prof.as_mut() {
