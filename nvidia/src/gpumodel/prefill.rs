@@ -101,6 +101,18 @@ pub(crate) fn aux_prefill_bytes(c: &crate::model::Config, tmax: usize, stream: b
         + if super_rows(tmax) > 0 && super_shared_aux() { shared_w_bytes(c) + super_rows(tmax) * c.dim * 6 } else { 0 }
 }
 
+/// DSX_HC_DOTS24=0: prefill's hc dots on the 4-row tiles (hc_dots_t) instead of 24-row ones (bit-identical)
+fn hc_dots24() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DSX_HC_DOTS24").map_or(true, |v| v != "0"))
+}
+
+/// DSX_HC_DOTS_CHECK=1 (debugging): compare hc_dots_t24 with hc_dots_t on every call
+fn hc_dots_check() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("DSX_HC_DOTS_CHECK").is_some())
+}
+
 /// DSX_SUPER_SHARED_AUX=0: a super-chunk's shared expert stays on the main GPU. By default an aux GPU on the peer
 /// link computes it over the same f16 MoE input it already receives (the weights cross the link per layer, ~40 MB),
 /// into the sum it sends back: the main GPU's dense work in a super-chunk is what bounds it, the aux GPU's is not.
@@ -850,8 +862,22 @@ impl GpuModel<'_> {
 
     pub(super) fn hc_mixes_rows(&self, fnw: &(DMat, Buf, Buf), h: u64, out: u64, n: usize) -> Result<()> {
         let c = &self.m.cfg;
-        // tiled: 4 rows x 4 tokens per block, the same dots as hc_dots
-        self.g.launch(self.k["hc_dots_t"], (6, (n as u32).div_ceil(4), 1), 256, 0, &[Arg::P(fnw.0.buf.ptr), Arg::P(h), Arg::P(out), Arg::I((c.hc * c.dim) as i32), Arg::F(c.eps), Arg::I(n as i32)])?;
+        // tiled: 24 rows x 4 tokens per block (hc_dots_t24; DSX_HC_DOTS24=0: 4 rows, hc_dots_t), the same dots as hc_dots
+        let args = [Arg::P(fnw.0.buf.ptr), Arg::P(h), Arg::P(out), Arg::I((c.hc * c.dim) as i32), Arg::F(c.eps), Arg::I(n as i32)];
+        if hc_dots24() {
+            self.g.launch(self.k["hc_dots_t24"], (1, (n as u32).div_ceil(4), 1), 256, 0, &args)?;
+            if hc_dots_check() {
+                // debugging: the 4-row kernel into a scratch buffer, compared bit for bit
+                let chk = self.g.alloc(n * 24 * 4)?;
+                self.g.launch(self.k["hc_dots_t"], (6, (n as u32).div_ceil(4), 1), 256, 0, &[Arg::P(fnw.0.buf.ptr), Arg::P(h), Arg::P(chk.ptr), Arg::I((c.hc * c.dim) as i32), Arg::F(c.eps), Arg::I(n as i32)])?;
+                let a: Vec<u32> = self.g.download(out, n * 24)?;
+                let b: Vec<u32> = self.g.download(chk.ptr, n * 24)?;
+                let bad = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                eprintln!("hc_dots_t24 check: {n} tokens, {bad} of {} dots differ", n * 24);
+            }
+        } else {
+            self.g.launch(self.k["hc_dots_t"], (6, (n as u32).div_ceil(4), 1), 256, 0, &args)?;
+        }
         self.g.launch(self.k["hc_finish_w"], ((n as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(n as i32)])
     }
 

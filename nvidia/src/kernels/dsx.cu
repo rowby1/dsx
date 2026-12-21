@@ -1923,6 +1923,65 @@ extern "C" __global__ void hc_dots_t(const float *fn, const float *h, float *dot
   }
 }
 
+// hc_dots_t with all 24 rows per block (4 tokens): each token's h is read once instead of 6 times. Every (row, token)
+// keeps hc_dots' per-thread accumulation (same expressions, same thread -> j mapping, blockDim 256) and block_sum's
+// reduction tree (each warp's butterfly, then warp 0's butterfly over the 8 warp sums with zeros above), done for
+// all 100 values with two barriers instead of 100 block_sums, so the dots are bit-identical.
+// grid (1, ceil(T / 4)), block 256
+extern "C" __global__ void __launch_bounds__(256) hc_dots_t24(const float *fn, const float *h, float *dots, int hcd, float eps, int T) {
+  __shared__ float part[100][8];
+  __shared__ float sq[4];
+  const int t0 = blockIdx.y * 4;
+  const int nt = min(4, T - t0);
+  const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  float ss[4] = {0.f, 0.f, 0.f, 0.f}, acc[24][4];
+#pragma unroll
+  for (int r = 0; r < 24; r++)
+#pragma unroll
+    for (int q = 0; q < 4; q++) acc[r][q] = 0.f;
+  for (int j = threadIdx.x * 4; j < hcd; j += blockDim.x * 4) {
+    float4 xv[4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) xv[q] = q < nt ? *(const float4 *)(h + (size_t)(t0 + q) * hcd + j) : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int q = 0; q < 4; q++) ss[q] += xv[q].x * xv[q].x + xv[q].y * xv[q].y + xv[q].z * xv[q].z + xv[q].w * xv[q].w;
+#pragma unroll
+    for (int r = 0; r < 24; r++) {
+      const float4 wv = *(const float4 *)(fn + (size_t)r * hcd + j);
+#pragma unroll
+      for (int q = 0; q < 4; q++) acc[r][q] += wv.x * xv[q].x + wv.y * xv[q].y + wv.z * xv[q].z + wv.w * xv[q].w;
+    }
+  }
+  // stage 1 of block_sum for every value: the warp's butterfly, lane 0 keeps it
+#pragma unroll
+  for (int q = 0; q < 4; q++) {
+    const float v = warp_sum(ss[q]);
+    if (l == 0) part[q][w] = v;
+  }
+#pragma unroll
+  for (int r = 0; r < 24; r++)
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+      const float v = warp_sum(acc[r][q]);
+      if (l == 0) part[4 + r * 4 + q][w] = v;
+    }
+  __syncthreads();
+  const int nw = (blockDim.x + 31) >> 5;
+  // stage 2: warp 0's butterfly over the warp sums (lanes >= nw hold 0), the norms first
+  if (w < 4) {
+    float v = l < nw ? part[w][l] : 0.f;
+    v = warp_sum(v);
+    if (l == 0) sq[w] = v;
+  }
+  __syncthreads();
+  for (int idx = w; idx < 96; idx += nw) {
+    const int r = idx / 4, q = idx % 4;
+    float v = l < nw ? part[4 + idx][l] : 0.f;
+    v = warp_sum(v);
+    if (l == 0 && q < nt) dots[(t0 + q) * 24 + r] = v * rsqrtf(sq[q] / hcd + eps);
+  }
+}
+
 // pre/post/comb from the dots (Sinkhorn), one thread per token; in place on mixes [T][24]
 extern "C" __global__ void hc_finish(float *mixes, const float *scale, const float *base, float hc_eps, int iters, int T) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
