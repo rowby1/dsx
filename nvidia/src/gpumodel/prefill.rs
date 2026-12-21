@@ -98,6 +98,20 @@ fn stage_bytes(c: &crate::model::Config) -> usize {
 pub(crate) fn aux_prefill_bytes(c: &crate::model::Config, tmax: usize, stream: bool) -> usize {
     tmax * (c.dim * 16 + c.inter * 10 + 64) + c.inter * c.dim * 2 + (256 << 20) + if stream { NSTAGE * stage_bytes(c) } else { 0 }
         + super_rows(tmax).saturating_sub(tmax) * super_aux_row_bytes(c)
+        + if super_rows(tmax) > 0 && super_shared_aux() { shared_w_bytes(c) + super_rows(tmax) * c.dim * 6 } else { 0 }
+}
+
+/// DSX_SUPER_SHARED_AUX=0: a super-chunk's shared expert stays on the main GPU. By default an aux GPU on the peer
+/// link computes it over the same f16 MoE input it already receives (the weights cross the link per layer, ~40 MB),
+/// into the sum it sends back: the main GPU's dense work in a super-chunk is what bounds it, the aux GPU's is not.
+fn super_shared_aux() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DSX_SUPER_SHARED_AUX").map_or(true, |v| v != "0"))
+}
+
+/// room for one layer's shared gate, up and down weights in any upload format (int8 or 8-bit blocks plus scales)
+fn shared_w_bytes(c: &crate::model::Config) -> usize {
+    3 * c.inter * c.dim * 9 / 8 + (4 << 20)
 }
 
 /// DSX_PREFILL_SUPER=S (tokens, > the chunk): long prompts run S tokens at a time layer by layer. Attention still
@@ -130,6 +144,8 @@ pub struct SuperBufs {
     /// positions [S] and window rows [S][window] (each chunk-sized slice relative to its own start)
     pos: Buf,
     winidx: Buf,
+    /// recorded after a slice's f16 MoE input (and the layer's shared weights) went to the aux GPU
+    ev_sh: crate::gpu::Event,
 }
 
 pub struct PrefillBufs {
@@ -218,6 +234,11 @@ pub struct AuxPrefill {
     /// host -> device GB/s of this GPU's link: its share of the streamed experts
     pub link_gbs: f64,
     k: std::collections::HashMap<&'static str, crate::gpu::Kernel>,
+    /// super-chunk prefill (`super_shared_aux`): one layer's shared-expert weights, copied over the peer link, and the
+    /// super-chunk's f16 MoE input and shared-expert output, kept apart from x16 / out (peer attention's scratch)
+    shw: Option<Buf>,
+    shx16: Option<Buf>,
+    shout: Option<Buf>,
 }
 
 mod peer_index;
@@ -325,7 +346,14 @@ impl AuxPrefill {
         g1.bind();
         // super-chunk prefill ships every row of a layer's MoE input at once and gets every row's sum back
         let rmax = tmax.max(super_rows(tmax));
+        let sh = super_rows(tmax) > 0 && peer.is_some() && super_shared_aux();
+        let shw = if sh { Some(g1.alloc(shared_w_bytes(c))?) } else { None };
+        let shx16 = if sh { Some(g1.alloc(super_rows(tmax) * d * 2)?) } else { None };
+        let shout = if sh { Some(g1.alloc(super_rows(tmax) * d * 4)?) } else { None };
         Ok(AuxPrefill {
+            shw,
+            shx16,
+            shout,
             index_peer,
             peer,
             attention,
@@ -611,6 +639,7 @@ impl PrefillBufs {
                     wrow: f(s * c.top_k)?,
                     pos: g.alloc(s * 4)?,
                     winidx: g.alloc(s * c.window * 4)?,
+                    ev_sh: g.event()?,
                 }),
             },
         })
@@ -664,7 +693,7 @@ impl GpuModel<'_> {
     /// Prepare the aux GPUs for this layer's experts: x (shipped by prefill_ship_x), the token rows and weights, a
     /// zeroed sum. Returns one queue per aux GPU with work (`spans[i]`: its resident experts, then the streamed ones it
     /// was given, so the first copies overlap the resident experts' compute).
-    fn prefill_aux_begin<'a>(&'a self, pb: &PrefillBufs, li: usize, n: usize, spans: &[Vec<(usize, usize, usize)>], all_rows: &[i32], all_w: &[f32], peer: bool) -> Result<Vec<(usize, ExpQueue<'a>, Vec<(usize, usize, usize)>)>> {
+    fn prefill_aux_begin<'a>(&'a self, pb: &PrefillBufs, li: usize, n: usize, spans: &[Vec<(usize, usize, usize)>], all_rows: &[i32], all_w: &[f32], peer: bool, keep0: bool) -> Result<Vec<(usize, ExpQueue<'a>, Vec<(usize, usize, usize)>)>> {
         let d = self.m.cfg.dim;
         // the host waits for the x copy only (an event), not for the rest of GPU0's queue: a full sync here stalled
         // every layer behind the shared expert while no weights were copying
@@ -694,11 +723,18 @@ impl GpuModel<'_> {
             g1.htod(gp.rows.ptr, rows_h)?;
             g1.htod(gp.wrow.ptr, w_h)?;
             if peer { g1.record(gp.peer.as_ref().unwrap().indices_uploaded, false)?; }
-            g1.memset(gp.out.ptr, n * d * 4)?;
+            // keep0: aux GPU 0's sum starts from the super-chunk's shared expert (super_layers)
+            let keep = keep0 && i == 0;
+            if keep {
+                g1.dtod(gp.out.ptr, gp.shout.as_ref().unwrap().ptr, n * d * 4)?;
+            } else {
+                g1.memset(gp.out.ptr, n * d * 4)?;
+            }
             let (mut list, streamed): (Vec<_>, Vec<_>) = spans.iter().partition(|s| s1.slot_ptrs(li, s.0).is_some());
             anyhow::ensure!(streamed.is_empty() || !gp.estage.is_empty(), "streamed experts given to an aux GPU without staging buffers");
             list.extend(streamed);
-            let q = ExpQueue { g: g1, k: &gp.k, gather: "gather_h", x: gp.x16.ptr, rows: gp.rows.ptr, wrow: gp.wrow.ptr, gx16: gp.gx16.ptr, tx16: gp.tx16.ptr, gg: gp.gg.ptr, gu: gp.gu.ptr, h16: gp.h16.ptr, go: gp.go.ptr, w16: gp.w16.ptr, out: gp.out.ptr, store: Some(s1), estage: &gp.estage, ev_ready: &gp.ev_ready, ev_free: &gp.ev_free, nstaged: 0 };
+            let x = if keep { gp.shx16.as_ref().unwrap().ptr } else { gp.x16.ptr };
+            let q = ExpQueue { g: g1, k: &gp.k, gather: "gather_h", x, rows: gp.rows.ptr, wrow: gp.wrow.ptr, gx16: gp.gx16.ptr, tx16: gp.tx16.ptr, gg: gp.gg.ptr, gu: gp.gu.ptr, h16: gp.h16.ptr, go: gp.go.ptr, w16: gp.w16.ptr, out: gp.out.ptr, store: Some(s1), estage: &gp.estage, ev_ready: &gp.ev_ready, ev_free: &gp.ev_free, nstaged: 0 };
             q.start()?;
             qs.push((i, q, list.into_iter().copied().collect()));
         }
@@ -1153,8 +1189,6 @@ impl GpuModel<'_> {
         let sb = pb.sup.as_ref().unwrap();
         let tn = subs.last().unwrap().1;
         let row = hc * d * 4;
-        let mut sel = vec![0i32; tn * k];
-        let mut wts = vec![0f32; tn * k];
         for vi in 0..self.n_visits() {
             let (li, pass) = self.visit(vi);
             if li > c.cand_layer {
@@ -1162,6 +1196,39 @@ impl GpuModel<'_> {
             }
             (self.cur_visit, self.cur_pass, self.cur_lora) = (vi, pass, None);
             let tq = std::time::Instant::now();
+            // the shared expert on aux GPU 0 (super_shared_aux): its weights go over now, each slice's f16 input
+            // once the slice has it, and the slice's shared expert is queued there behind the next slice's
+            // attention (which the main GPU waits for), so it fills the aux GPU's idle time in this phase
+            let plan = self.super_shared_plan(li);
+            let sh_aux = plan.is_some();
+            let mut wsh = [(0u64, 0u64, 0i32); 3];
+            if let Some(p) = &plan {
+                let gp = self.aux[0].pre.as_ref().unwrap();
+                let base = gp.shw.as_ref().unwrap().ptr;
+                let mut off = 0u64;
+                for (wd, &(wp, sp, id, wb, sbytes)) in wsh.iter_mut().zip(p.iter()) {
+                    let dw = base + off;
+                    self.g.peer_copy(&self.aux[0].g, true, dw, wp, wb)?;
+                    off += (wb as u64).div_ceil(256) * 256;
+                    let ds = if sbytes > 0 { base + off } else { 0 };
+                    if sbytes > 0 {
+                        self.g.peer_copy(&self.aux[0].g, true, ds, sp, sbytes)?;
+                        off += (sbytes as u64).div_ceil(256) * 256;
+                    }
+                    *wd = (dw, ds, id);
+                }
+            }
+            let mut pending: Option<(usize, usize)> = None;
+            let shared_on_aux = |me: &Self, (a, n): (usize, usize)| -> Result<()> {
+                let ax = &me.aux[0];
+                let gp = ax.pre.as_ref().unwrap();
+                ax.g.bind();
+                ax.g.wait(sb.ev_sh, false)?;
+                let (x16, out) = (gp.shx16.as_ref().unwrap().ptr, gp.shout.as_ref().unwrap().ptr);
+                me.shared_rows(&ax.g, &gp.k, wsh, x16 + (a * d * 2) as u64, gp.gg.ptr, gp.gu.ptr, gp.h16.ptr, gp.w16.ptr, out + (a * d * 4) as u64, n)?;
+                me.g.bind();
+                Ok(())
+            };
             for (j, &(a, b)) in subs.iter().enumerate() {
                 let n = b - a;
                 let p0 = pos0 + a;
@@ -1180,6 +1247,9 @@ impl GpuModel<'_> {
                 self.loop_swap_ring(li, pass);
                 let r = self.prefill_attention(pb, li, 0, n, n, p0);
                 self.loop_swap_ring(li, pass);
+                if let Some(pn) = pending.take() {
+                    shared_on_aux(self, pn)?;
+                }
                 if !r? {
                     self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.a.ptr), Arg::P(pb.mix_a.ptr), Arg::I(d as i32)])?;
                 }
@@ -1195,12 +1265,18 @@ impl GpuModel<'_> {
                 self.g.launch(self.k["to_bf16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.act16.ptr), Arg::I((n * d) as i32)])?;
                 self.g.gemm_bf16(pb.act16.ptr, l.gate_w.buf.ptr, pb.tmp_ptr(), n, d, c.n_experts, c.n_experts)?;
                 self.g.launch(self.k["router_topk"], (n as u32, 1, 1), 32, 0, &[Arg::P(pb.tmp_ptr()), Arg::P(l.gate_bias.ptr), Arg::P(pb.gg.ptr), Arg::P(pb.go.ptr), Arg::I(c.n_experts as i32), Arg::I(k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
-                let s: Vec<i32> = self.g.download(pb.gg.ptr, n * k)?;
-                let wv: Vec<f32> = self.g.download(pb.go.ptr, n * k)?;
-                sel[a * k..b * k].copy_from_slice(&s);
-                wts[a * k..b * k].copy_from_slice(&wv);
+                // picks stay on the device until the layer's experts (one download, no host wait per slice)
+                self.g.dtod(sb.rows.ptr + (a * k * 4) as u64, pb.gg.ptr, n * k * 4)?;
+                self.g.dtod(sb.wrow.ptr + (a * k * 4) as u64, pb.go.ptr, n * k * 4)?;
                 // the experts read f16 rows (gather_f16 rounds the same way)
                 self.g.launch(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(sb.x16.ptr + (a * d * 2) as u64), Arg::I((n * d) as i32)])?;
+                if sh_aux {
+                    let gp = self.aux[0].pre.as_ref().unwrap();
+                    self.g.peer_copy(&self.aux[0].g, true, gp.shx16.as_ref().unwrap().ptr + (a * d * 2) as u64, sb.x16.ptr + (a * d * 2) as u64, n * d * 2)?;
+                    self.g.record(sb.ev_sh, false)?;
+                    pending = Some((a, n));
+                    continue;
+                }
                 // shared expert -> the slice's MoE sum (routed experts add to it, as in prefill_moe)
                 self.gemm(pb, &l.sh_gate, x, pb.gg.ptr, n)?;
                 self.gemm(pb, &l.sh_up, x, pb.gu.ptr, n)?;
@@ -1220,8 +1296,13 @@ impl GpuModel<'_> {
                 self.g.sync()?;
                 *self.prof.as_mut().unwrap().entry("prefill attention+indexer").or_default() += tq.elapsed().as_secs_f64();
             }
+            if let Some(pn) = pending.take() {
+                shared_on_aux(self, pn)?;
+            }
             let tq = std::time::Instant::now();
-            self.super_experts(pb, li, tn, &sel, &wts)?;
+            let sel: Vec<i32> = self.g.download(sb.rows.ptr, tn * k)?;
+            let wts: Vec<f32> = self.g.download(sb.wrow.ptr, tn * k)?;
+            self.super_experts(pb, li, tn, &sel, &wts, sh_aux)?;
             if self.prof.is_some() {
                 self.g.sync()?;
                 *self.prof.as_mut().unwrap().entry("prefill moe").or_default() += tq.elapsed().as_secs_f64();
@@ -1237,7 +1318,29 @@ impl GpuModel<'_> {
     /// One layer's routed experts over all `n` super-chunk rows (sb.x16 in, added to sb.a): prefill_moe's split
     /// between resident and streamed experts without the CPU share; an expert with more rows than the chunk scratch
     /// runs in chunk-sized pieces.
-    fn super_experts(&self, pb: &PrefillBufs, li: usize, n: usize, sel: &[i32], wts: &[f32]) -> Result<()> {
+    /// The shared-expert weights of layer `li` as (pointer, scale pointer, type id, bytes, scale bytes) per matrix,
+    /// when an aux GPU computes a super-chunk's shared expert (`super_shared_aux`), else None.
+    fn super_shared_plan(&self, li: usize) -> Option<[(u64, u64, i32, usize, usize); 3]> {
+        let a = self.aux.first()?;
+        let gp = a.pre.as_ref()?;
+        let shw = gp.shw.as_ref()?;
+        gp.peer.as_ref()?;
+        let l = &self.layers[li];
+        let mut out = [(0, 0, 0, 0, 0); 3];
+        let mut total = 0;
+        for (o, w) in out.iter_mut().zip([&l.sh_gate, &l.sh_up, &l.sh_down]) {
+            if w.q6.is_some() || w.act_fp8 {
+                return None;
+            }
+            let (wp, sp, id) = w.ptrs(0);
+            let sb = w.scale.as_ref().map_or(0, |b| b.bytes);
+            *o = (wp, sp, id, w.buf.bytes, sb);
+            total += w.buf.bytes + sb + 512;
+        }
+        (total <= shw.bytes && self.cur_lora.is_none()).then_some(out)
+    }
+
+    fn super_experts(&self, pb: &PrefillBufs, li: usize, n: usize, sel: &[i32], wts: &[f32], sh_aux: bool) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let d = c.dim;
@@ -1300,15 +1403,20 @@ impl GpuModel<'_> {
         let main_spans = cut(main_spans);
         let aux_spans: Vec<_> = aux_spans.into_iter().map(cut).collect();
         let use_aux = aux_spans.iter().any(|v| !v.is_empty());
-        if use_aux {
-            for (a, sp) in self.aux.iter().zip(&aux_spans) {
-                if !sp.is_empty() {
+        // the shared expert went to aux GPU 0 with each slice (super_layers): the main GPU's sum starts at zero, the
+        // aux GPU already holds every row's input and adds its experts to the shared expert's output
+        if sh_aux {
+            self.g.memset(sb.a.ptr, n * d * 4)?;
+        }
+        if use_aux || sh_aux {
+            for (i, (a, sp)) in self.aux.iter().zip(&aux_spans).enumerate() {
+                if !sp.is_empty() && !(sh_aux && i == 0) {
                     self.g.peer_copy(&a.g, true, a.pre.as_ref().unwrap().x16.ptr, sb.x16.ptr, n * d * 2)?;
                 }
             }
             self.g.record(pb.ev_x, false)?;
         }
-        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, true)? } else { vec![] };
+        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, true, sh_aux)? } else { vec![] };
         let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_h", x: sb.x16.ptr, rows: sb.rows.ptr, wrow: sb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: sb.a.ptr, store: self.exp0.as_ref(), estage: &pb.estage, ev_ready: &pb.ev_ready, ev_free: &pb.ev_free, nstaged: 0 };
         main.start()?;
         qs.insert(0, (usize::MAX, main, main_spans));
@@ -1321,10 +1429,19 @@ impl GpuModel<'_> {
         for (i, q, _) in qs.iter().skip(1) {
             q.g.record(self.aux[*i].pre.as_ref().unwrap().peer.as_ref().unwrap().sum_ready, false)?;
         }
+        if sh_aux && aux_spans[0].is_empty() {
+            // no routed expert there: its sum is the shared expert alone
+            let a = &self.aux[0];
+            let gp = a.pre.as_ref().unwrap();
+            a.g.bind();
+            a.g.event_sync(gp.peer.as_ref().unwrap().indices_uploaded)?;
+            a.g.dtod(gp.out.ptr, gp.shout.as_ref().unwrap().ptr, n * d * 4)?;
+            a.g.record(gp.peer.as_ref().unwrap().sum_ready, false)?;
+        }
         drop(qs);
         self.g.bind();
-        for (a, sp) in self.aux.iter().zip(&aux_spans) {
-            if sp.is_empty() {
+        for (i, (a, sp)) in self.aux.iter().zip(&aux_spans).enumerate() {
+            if sp.is_empty() && !(sh_aux && i == 0) {
                 continue;
             }
             let gp = a.pre.as_ref().unwrap();
@@ -2026,7 +2143,7 @@ impl GpuModel<'_> {
             self.prof_mark("prefill moe . resident few-token experts (decode kernels)", tpd)?;
         }
         // The activation transfer was queued ahead of the shared expert.
-        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, peer)? } else { vec![] };
+        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, peer, false)? } else { vec![] };
         let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: pb.out.ptr, store: self.exp0.as_ref(), estage: &pb.estage, ev_ready: &pb.ev_ready, ev_free: &pb.ev_free, nstaged: 0 };
         main.start()?;
         qs.insert(0, (usize::MAX, main, spans));
@@ -2108,6 +2225,22 @@ impl GpuModel<'_> {
             self.g.launch(self.k["add_inplace"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.out.ptr), Arg::P(pb.go.ptr), Arg::I((n * d) as i32)])?;
         }
         self.finish_moe(pb, r0, n)
+    }
+
+    /// The shared expert over `n` f16 rows `x16` on GPU `g` (weights (pointer, scale, type id) for gate, up, down):
+    /// `out` = down(swiglu(gate x, up x)), f32. The same dequant + f16 GEMM steps as prefill_moe's shared expert.
+    #[allow(clippy::too_many_arguments)]
+    fn shared_rows(&self, g: &Gpu, k: &std::collections::HashMap<&'static str, crate::gpu::Kernel>, w: [(u64, u64, i32); 3], x16: u64, gg: u64, gu: u64, h16: u64, w16: u64, out: u64, n: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (d, inter) = (c.dim, c.inter);
+        for (&(wp, sp, id), y) in w[..2].iter().zip([gg, gu]) {
+            g.launch(dq_kernel(k, id, d), dq_grid(id, inter, d), 256, 0, &[Arg::I(id), Arg::P(wp), Arg::P(sp), Arg::P(w16), Arg::I(inter as i32), Arg::I(d as i32)])?;
+            g.gemm_f16(x16, w16, y, n, d, inter, inter)?;
+        }
+        g.launch(k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(gg), Arg::P(gu), Arg::P(0), Arg::P(h16), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+        let (wp, sp, id) = w[2];
+        g.launch(dq_kernel(k, id, inter), dq_grid(id, d, inter), 256, 0, &[Arg::I(id), Arg::P(wp), Arg::P(sp), Arg::P(w16), Arg::I(d as i32), Arg::I(inter as i32)])?;
+        g.gemm_f16(h16, w16, out, n, inter, d, d)
     }
 
     /// a = bf16(out)
