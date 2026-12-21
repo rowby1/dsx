@@ -980,7 +980,15 @@ fn multi_request(
             }
         }
     };
+    let adapt0 = (gm.adapt_s, gm.adapt_scan_s, gm.adapt_runs, gm.adapt_swaps, gm.cpu_picks());
     let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
+    if std::env::var_os("DSX_ADAPT_STATS").is_some() {
+        let picks = gm.cpu_picks();
+        let (all, cpu) = (picks.0.saturating_sub(adapt0.4.0), picks.1.saturating_sub(adapt0.4.1));
+        tracing::info!(runs = gm.adapt_runs - adapt0.2, swaps = gm.adapt_swaps - adapt0.3,
+            scan_ms = format!("{:.3}", (gm.adapt_scan_s - adapt0.1) * 1e3), adapt_ms = format!("{:.3}", (gm.adapt_s - adapt0.0) * 1e3),
+            cpu_pick_percent = format!("{:.2}", 100.0 * cpu as f64 / all.max(1) as f64), "adaptive placement");
+    }
     let live_logits = raw;
     if let Some(sid) = session_id {
         cache.hit(sid);

@@ -36,7 +36,9 @@ Debug: `DSX_DUMP=dir` (per-layer residual streams, ref vs GPU), `DSX_ROUTES=1` (
 Placement experiments: `DSX_GPUS=0,2`, `DSX_AUX_ADAPTIVE=1/0`, `DSX_AUX_STREAM=1/0` (other GPUs' share of prefill's
 expert stream), `DSX_STREAM_MAIN_W=x` (the main GPU's weight in that split, default 2), `DSX_ADAPT=N`, `DSX_ADAPT_AUX=N`
 (in-flight swaps on other GPUs), `DSX_DECAY=x` (usage decay per token, default 0.97), `DSX_ROUTE_BIAS=x` (selection
-bonus for VRAM experts; changes the model's routing). Profiling: `DSX_EVPROF=1` (GPU event times per decode stage).
+bonus for VRAM experts; changes the model's routing), `DSX_ADAPT_FAST_SCAN=1` (select the candidates and victims a
+step can use before sorting them; the same replacements apart from ties). Profiling: `DSX_EVPROF=1` (GPU event times per decode stage),
+`DSX_ADAPT_STATS=1` (per-request adaptive steps, swaps, scan time and CPU pick share in the server log).
 Sensitivity: `DSX_NOISE=A-B:REL` (Gaussian noise on layers A..B's routed expert outputs in prefill).
 
 ### Expert startup order

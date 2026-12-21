@@ -189,6 +189,11 @@ pub struct GpuModel<'m> {
     adapt: usize,
     pub adapt_swaps: usize,
     pub adapt_s: f64,
+    /// adapt_step calls and the seconds spent choosing replacements (DSX_ADAPT_STATS reports them per request)
+    pub adapt_runs: u64,
+    pub adapt_scan_s: f64,
+    /// DSX_ADAPT_FAST_SCAN=1: keep only the candidates and victims a step can use before sorting them
+    adapt_fast_scan: bool,
     /// on_cpu flag changes from adapt_step, applied after the token's sync (the CPU worker may still be running the token)
     adapt_flags: Vec<(usize, bool)>,
     /// automatic tiering (tier.rs): fixed-set stores take run-time moves; moves in flight ((layer, expert), prefetch slot)
@@ -598,6 +603,9 @@ impl<'m> GpuModel<'m> {
             adapt: std::env::var("DSX_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             adapt_swaps: 0,
             adapt_s: 0.0,
+            adapt_runs: 0,
+            adapt_scan_s: 0.0,
+            adapt_fast_scan: std::env::var("DSX_ADAPT_FAST_SCAN").is_ok_and(|v| v == "1"),
             adapt_flags: vec![],
             tier: None,
             tier_swap: false,
@@ -1325,6 +1333,14 @@ impl<'m> GpuModel<'m> {
     /// picks replacements and starts them (their copies wait for the token on the side stream); the victims' on_cpu flags
     /// go to `adapt_flags` for after the sync. Finished replacements are committed after the sync (`adapt_commit`).
     fn adapt_step(&mut self) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let r = self.adapt_select();
+        self.adapt_runs += 1;
+        self.adapt_scan_s += t0.elapsed().as_secs_f64();
+        r
+    }
+
+    fn adapt_select(&mut self) -> Result<()> {
         let ne = self.m.cfg.n_experts;
         let (Some(w), Some(arena)) = (self.worker.as_ref(), self.arena) else { return Ok(()) };
         // replacements in flight on any store, tiering's included
@@ -1347,22 +1363,41 @@ impl<'m> GpuModel<'m> {
                 (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && arena.get(l, e).is_some()).then_some((v, l, e))
             })
             .collect();
+        let fast = self.adapt_fast_scan;
+        // only the hottest room * 4 candidates are tried: select them before sorting
+        if fast && cand.len() > room * 4 {
+            cand.select_nth_unstable_by(room * 4, |a, b| b.0.total_cmp(&a.0));
+            cand.truncate(room * 4);
+        }
         cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         cand.truncate(room * 4);
         // per store: residents by quant types, coldest last (popped first)
         type Victims = std::collections::HashMap<(crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>>;
+        let rest_now = tier.map_or(0, |t| t.rest_clock());
         let mut victims: Vec<Victims> = stores
             .iter()
             .map(|(_, s)| {
                 let mut v: Victims = Default::default();
-                for (vl, ve) in s.residents() {
+                // one list per type pair, found by a linear search (one or two pairs in practice)
+                let mut lists: Vec<((crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>)> = vec![];
+                for ((vl, ve), ty) in s.residents_typed() {
                     // an expert tiering exchanged in to take work off a late GPU stays while it rests
-                    if tier.is_some_and(|t| t.rests(vl, ve)) {
+                    if tier.is_some_and(|t| t.rests_at(rest_now, vl, ve)) {
                         continue;
                     }
-                    v.entry(s.types(vl, ve).unwrap()).or_default().push((sc(vl, ve), vl, ve));
+                    let item = (sc(vl, ve), vl, ve);
+                    match lists.iter_mut().find(|(k, _)| *k == ty) {
+                        Some((_, list)) => list.push(item),
+                        None => lists.push((ty, vec![item])),
+                    }
                 }
+                v.extend(lists);
                 for x in v.values_mut() {
+                    // a step pops at most `room` victims: keep the coldest room
+                    if fast && x.len() > room {
+                        x.select_nth_unstable_by(room, |a, b| a.0.total_cmp(&b.0));
+                        x.truncate(room);
+                    }
                     x.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                 }
                 v
