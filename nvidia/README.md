@@ -125,8 +125,14 @@ that cannot start logs why and stays off.
 | Environment variable | Work on the auxiliary GPU | Size override | Numerics |
 |---|---|---|---|
 | `DSX_DECODE_PEER_QB` | The last 24 of the 64 Q-B heads | `DSX_DECODE_PEER_QB_HEADS` (1-63) | Bit-identical |
+| `DSX_DECODE_PEER_O` | The last 4 of the 8 O-A groups and the matching O-B input columns | `DSX_DECODE_PEER_O_GROUPS` (1-7) | O-B summed in two parts |
+| `DSX_DECODE_PEER_HEAD` | The last 50% of the LM head rows | `DSX_DECODE_PEER_HEAD_SHARE` (1-99) | Bit-identical |
 
-The main GPU keeps the KV cache, the indexer and sparse attention.
+The main GPU keeps the KV cache, the indexer and sparse attention. For the O
+split, the attention merge writes the peer's heads over the link and the two
+GPUs hand off through stream memory flags; the main GPU adds the peer's O-B
+partial before `hc_post`. With the defaults on DeepSeek V4.1 Flash 1214 the
+three features take about 0.7, 1.6 and 0.3 GiB on the auxiliary GPU.
 
 ## Prefill checkpoint
 

@@ -236,6 +236,10 @@ pub struct GpuModel<'m> {
     fuse4: bool,
     /// one token: Q-B heads split with the peer GPU (DSX_DECODE_PEER_QB; off by default)
     decode_query: Option<decode_peer::DecodeQuery>,
+    /// one token: O-A groups and O-B columns split with the peer GPU (DSX_DECODE_PEER_O; off by default)
+    decode_o: Option<decode_peer::DecodeO>,
+    /// one token: LM head rows split with the peer GPU (DSX_DECODE_PEER_HEAD; off by default)
+    decode_head: Option<decode_peer::DecodeHead>,
     post_attn_done: bool,
     post_ffn_done: bool,
     warned_nan: bool,
@@ -688,6 +692,8 @@ impl<'m> GpuModel<'m> {
             // window 34: 36.05 -> 36.03 tok/s teacher-forced (no gain): opt-in
             fuse4: std::env::var("DSX_FUSE4").is_ok_and(|v| v == "1"),
             decode_query: None,
+            decode_o: None,
+            decode_head: None,
             post_attn_done: false,
             post_ffn_done: false,
             warned_nan: false,
@@ -1175,6 +1181,18 @@ impl<'m> GpuModel<'m> {
                 match decode_peer::DecodeQuery::new(&gm) {
                     Ok(q) => gm.decode_query = Some(q),
                     Err(e) => eprintln!("DSX_DECODE_PEER_QB: off ({e})"),
+                }
+            }
+            if decode_peer::requested(link, "DSX_DECODE_PEER_O") {
+                match decode_peer::DecodeO::new(&gm) {
+                    Ok(o) => gm.decode_o = Some(o),
+                    Err(e) => eprintln!("DSX_DECODE_PEER_O: off ({e})"),
+                }
+            }
+            if decode_peer::requested(link, "DSX_DECODE_PEER_HEAD") {
+                match decode_peer::DecodeHead::new(&gm) {
+                    Ok(h) => gm.decode_head = Some(h),
+                    Err(e) => eprintln!("DSX_DECODE_PEER_HEAD: off ({e})"),
                 }
             }
             gm.g.bind();
@@ -2333,7 +2351,12 @@ impl<'m> GpuModel<'m> {
             self.g.launch(self.k["sparse_attn_tile"], (1, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(self.q.ptr), Arg::P(l.window.ptr), Arg::P(self.tokp.ptr), Arg::I(w as i32), Arg::P(comp_ptr), Arg::P(self.comp_idx.ptr), Arg::I(n_comp_rows as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
             self.ev(li, 14)?;
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
-            self.g.launch(self.k["sparse_attn_merge_rf"], (1, nh as u32, 1), (hd / 2) as u32, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
+            let args = [Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)];
+            match self.decode_o.as_ref() {
+                // the merge also writes the peer's heads and releases its O-A and O-B part
+                Some(o) => o.merge(self, li, &args)?,
+                None => self.g.launch(self.k["sparse_attn_merge_rf"], (1, nh as u32, 1), (hd / 2) as u32, 0, &args)?,
+            }
         } else {
             self.sparse_attn_small(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows, l.sinks.ptr, self.o.ptr)?;
             self.ev(li, 14)?;
@@ -2347,6 +2370,24 @@ impl<'m> GpuModel<'m> {
         let gsz = nh * hd / c.o_groups;
         // wo_a's bf16 rounding inside the GEMV (gemv_q8g_bf) when it is the Q8_0 one
         let rounded = l.o_a.q8r && self.fuse2 && lora.is_none();
+        if let Some(o) = self.decode_o.as_ref().filter(|_| fuse3) {
+            // the peer took the last groups and O-B columns at the merge; the same kernels on the rest
+            let mk = o.main_rows;
+            let (wp, sp, _) = l.o_a.ptrs(0);
+            self.g.launch(self.k["gemv_q8g_bf"], ((mk as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I(mk as i32), Arg::I(gsz as i32), Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::P(sp)])?;
+            let ob = &l.o_b;
+            let (wp, sp, _) = ob.ptrs(0);
+            self.g.launch(o.part, ((ob.rows as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.r.ptr), Arg::P(self.a.ptr), Arg::I(ob.rows as i32), Arg::I(mk as i32), Arg::I(ob.cols as i32), Arg::P(sp)])?;
+            // hc_post after the sum when the unsplit path would fuse it into O-B (DSX_FUSE4, DSX_Q8_OB_POST)
+            let post = (self.fuse4 || self.q8_ob_post) && ob.rows >= 2048 && ob.rows == c.dim;
+            if post {
+                self.hc_join_main()?;
+            }
+            o.join(self)?;
+            self.g.launch(o.add, ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.a.ptr), Arg::P(o.partial.ptr), Arg::P(self.h.ptr), Arg::P(self.mix_a.ptr), Arg::I(d as i32), Arg::I(post as i32)])?;
+            self.post_attn_done = post;
+            return Ok(());
+        }
         if self.q8_output && rounded && c.o_groups == 8 && c.o_lora == 1024 && gsz == 4096 {
             let (wp, sp, _) = l.o_a.ptrs(0);
             self.g.launch(self.k["gemv_q8g_bf_oa"], (8192 / 2, 1, 1), 64, 0,
@@ -2918,7 +2959,15 @@ impl<'m> GpuModel<'m> {
         }
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
         self.hc_pre_norm(&self.mix_f, &self.out_norm, false)?;
-        self.gemv(&self.head, self.x.ptr, self.logits.ptr)?;
+        match self.decode_head.as_ref().filter(|_| self.lp.is_none()) {
+            Some(dh) => {
+                // the peer's rows go first; logits are complete once the main stream waited for `done`
+                dh.launch(self, self.x.ptr, self.logits.ptr)?;
+                self.gemv_rows_t(&self.head, 0, dh.main_rows, self.x.ptr, self.logits.ptr, 1)?;
+                self.g.wait(dh.done, false)?;
+            }
+            None => self.gemv(&self.head, self.x.ptr, self.logits.ptr)?,
+        }
         self.pos += 1;
         self.seq_base += self.n_visits() as u32;
         if let Some(p) = self.prof.as_mut() {

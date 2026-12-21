@@ -702,6 +702,24 @@ impl Gpu {
         unsafe { check(cu::cuStreamWriteValue32_v2(self.stream, addr, value, 0), "cuStreamWriteValue32") }
     }
 
+    /// The main (par = false) or parallel stream waits until the u32 at `addr` equals `value`.
+    pub(crate) fn wait_value_eq(&self, par: bool, addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        let stream = if par { self.par } else { self.stream };
+        unsafe {
+            check(
+                cu::cuStreamWaitValue32_v2(stream, addr, value, cu::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_EQ as u32),
+                "cuStreamWaitValue32",
+            )
+        }
+    }
+
+    /// The parallel stream writes `value` to the u32 at `addr` (this or a peer GPU's memory) after its prior work.
+    pub(crate) fn write_value_par(&self, addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuStreamWriteValue32_v2(self.par, addr, value, 0), "cuStreamWriteValue32") }
+    }
+
     pub fn launch(&self, k: Kernel, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         self.launch_on(self.stream, k, grid, block, smem, args)
     }
