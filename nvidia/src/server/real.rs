@@ -594,19 +594,37 @@ fn prefill_with_anchors(
         usize::MAX
     };
     let mut anchor_failed = false;
-    while s0 < tokens.len() {
-        let mut e = (s0 + pb.tmax).min(tokens.len());
-        if e < tokens.len() && tokens.len() - e < cone {
-            e = tokens.len().saturating_sub(cone).max(s0 + 1);
+    // the calls: the chunk loop's cuts (the final one holds the decoder cone), with super-chunks between the first
+    // chunk and the final one where the model takes them (gm.prefill_cap), doubling from the chunk so the first
+    // super-chunk's Engram rows can be read ahead within one chunk's time
+    let n = tokens.len();
+    let mut plan: Vec<(usize, usize)> = vec![];
+    let mut grow = pb.tmax;
+    while plan.last().map_or(0, |p| p.1) < n {
+        let a = plan.last().map_or(0, |p| p.1);
+        let mut e = (a + pb.tmax).min(n);
+        if e < n && n - e < cone {
+            e = n.saturating_sub(cone).max(a + 1);
         }
-        let last = e == tokens.len();
-        if !last {
-            // the chunk after this one, cut the same way: its Engram rows are read while this chunk runs
-            let mut e2 = (e + pb.tmax).min(tokens.len());
-            if e2 < tokens.len() && tokens.len() - e2 < cone {
-                e2 = tokens.len().saturating_sub(cone).max(e + 1);
-            }
-            gm.engram_prefetch(&tokens[s0..e], &tokens[e..e2]);
+        let cap = gm.prefill_cap(&pb, start + a).min(grow);
+        if a > 0 && cap > pb.tmax {
+            e = e.max((a + cap).min(n.saturating_sub(pb.tmax.max(cone))));
+        }
+        if a > 0 {
+            grow = grow.saturating_mul(2);
+        } else {
+            grow = 2 * pb.tmax;
+        }
+        plan.push((a, e));
+    }
+    for ci in 0..plan.len() {
+        let e = plan[ci].1;
+        let last = e == n;
+        if let Some(&(a2, e2)) = plan.get(ci + 1) {
+            // the call after this one: its Engram rows are read while this call runs (one request per chunk-sized
+            // slice, the pieces prefill_chunk will look for)
+            let slices = if e2 - a2 > pb.tmax { GpuModel::super_slices(pb.tmax, e2 - a2) } else { vec![(0, e2 - a2)] };
+            gm.engram_prefetch_slices(&tokens[s0..a2], &tokens[a2..e2], &slices);
         }
         match gm.prefill_chunk(&pb, &tokens[s0..e], last) {
             Ok(v) => {

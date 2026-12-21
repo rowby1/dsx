@@ -97,6 +97,39 @@ fn stage_bytes(c: &crate::model::Config) -> usize {
 /// VRAM an aux GPU's prefill buffers take (placement leaves this free); `stream` adds the expert staging buffers
 pub(crate) fn aux_prefill_bytes(c: &crate::model::Config, tmax: usize, stream: bool) -> usize {
     tmax * (c.dim * 16 + c.inter * 10 + 64) + c.inter * c.dim * 2 + (256 << 20) + if stream { NSTAGE * stage_bytes(c) } else { 0 }
+        + super_rows(tmax).saturating_sub(tmax) * super_aux_row_bytes(c)
+}
+
+/// DSX_PREFILL_SUPER=S (tokens, > the chunk): long prompts run S tokens at a time layer by layer. Attention still
+/// works on chunk-sized slices, but every layer's routed experts run once over all S rows, so each expert no GPU
+/// holds crosses the host link once per S tokens instead of once per chunk. Same operations per row; the cost is
+/// S rows of residual stream, MoE input and output on the main GPU (and MoE input/output rows on the aux GPUs).
+pub(crate) fn super_rows(tmax: usize) -> usize {
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let s = *P.get_or_init(|| std::env::var("DSX_PREFILL_SUPER").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if tmax > 0 && s > tmax { s } else { 0 }
+}
+
+/// an aux GPU's VRAM per super-chunk row beyond the chunk: f16 MoE input, f32 sum, token rows and weights
+fn super_aux_row_bytes(c: &crate::model::Config) -> usize {
+    c.dim * 2 + c.dim * 4 + 8 * 4 * 2
+}
+
+/// Main-GPU buffers for super-chunk prefill (`super_rows`), S rows each.
+pub struct SuperBufs {
+    pub s: usize,
+    /// residual stream [S][hc][dim] f32 and its ffn mix [S][24]
+    h: Buf,
+    mf: Buf,
+    /// MoE input as f16 [S][dim] (what the expert kernels read), MoE output [S][dim] f32
+    x16: Buf,
+    a: Buf,
+    /// token rows and weights of one layer's routed experts [S * top_k]
+    rows: Buf,
+    wrow: Buf,
+    /// positions [S] and window rows [S][window] (each chunk-sized slice relative to its own start)
+    pos: Buf,
+    winidx: Buf,
 }
 
 pub struct PrefillBufs {
@@ -152,6 +185,7 @@ pub struct PrefillBufs {
     out: Buf,
     logits: Buf,
     attn_tc: crate::attn::SparseAttnTc,
+    pub sup: Option<SuperBufs>,
 }
 
 /// An aux GPU's share of prefill: its resident experts run there on activations shipped over its link
@@ -289,13 +323,15 @@ impl AuxPrefill {
         load_optional_kernels(g1, &mut k)?;
         let PeerPlan { peer, index_peer, attention, .. } = plan.unwrap_or_else(|| PeerPlan::new(main, g1, m, stream && dual, first));
         g1.bind();
+        // super-chunk prefill ships every row of a layer's MoE input at once and gets every row's sum back
+        let rmax = tmax.max(super_rows(tmax));
         Ok(AuxPrefill {
             index_peer,
             peer,
             attention,
-            x16: g1.alloc(tmax * d * 2)?,
-            rows: g1.alloc(tmax * 8 * 4)?,
-            wrow: g1.alloc(tmax * 8 * 4)?,
+            x16: g1.alloc(rmax * d * 2)?,
+            rows: g1.alloc(rmax * 8 * 4)?,
+            wrow: g1.alloc(rmax * 8 * 4)?,
             gx16: g1.alloc(tmax * d * 2)?,
             tx16: g1.alloc(tmax * d * 2)?,
             gg: g1.alloc(tmax * inter * 4)?,
@@ -303,9 +339,9 @@ impl AuxPrefill {
             h16: g1.alloc(tmax * inter * 2)?,
             go: g1.alloc(tmax * d * 4)?,
             w16: g1.alloc(inter * d * 2)?,
-            out: g1.alloc(tmax * d * 4)?,
+            out: g1.alloc(rmax * d * 4)?,
             out_host: crate::gpu::HostBuf::new(tmax * d * 4)?,
-            idx_host: crate::gpu::HostBuf::new(tmax * 8 * 4 * 2)?,
+            idx_host: crate::gpu::HostBuf::new(rmax * 8 * 4 * 2)?,
             estage: if stream { (0..NSTAGE).map(|_| g1.alloc(stage_bytes(c))).collect::<Result<_>>()? } else { vec![] },
             ev_ready: if stream { (0..NSTAGE).map(|_| g1.event()).collect::<Result<_>>()? } else { vec![] },
             ev_free: if stream { (0..NSTAGE).map(|_| g1.event()).collect::<Result<_>>()? } else { vec![] },
@@ -563,6 +599,20 @@ impl PrefillBufs {
             out: f(tmax * c.dim)?,
             logits: f(crate::handoff::MAXT * c.vocab)?, // [rows][vocab]: a verify pass's logits
             attn_tc: crate::attn::SparseAttnTc::new(g)?,
+            sup: match super_rows(tmax) {
+                0 => None,
+                s => Some(SuperBufs {
+                    s,
+                    h: f(s * c.hc * c.dim)?,
+                    mf: f(s * 24)?,
+                    x16: g.alloc(s * c.dim * 2)?,
+                    a: f(s * c.dim)?,
+                    rows: g.alloc(s * c.top_k * 4)?,
+                    wrow: f(s * c.top_k)?,
+                    pos: g.alloc(s * 4)?,
+                    winidx: g.alloc(s * c.window * 4)?,
+                }),
+            },
         })
     }
 }
@@ -781,7 +831,25 @@ impl GpuModel<'_> {
     /// Prefill `tokens` at positions self.pos.. ; `last` = this chunk ends the prompt (run the decoder tail and
     /// return the logits of the final token).
     pub fn prefill_chunk(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool) -> Result<Option<Vec<f32>>> {
+        if tokens.len() > pb.tmax {
+            anyhow::ensure!(!last && self.prefill_cap(pb, self.pos) >= tokens.len(), "prefill call of {} tokens past the chunk ({})", tokens.len(), pb.tmax);
+            return self.prefill_super(pb, tokens);
+        }
         Ok(self.prefill_pass(pb, tokens, last, false)?.map(|mut v| v.pop().unwrap()))
+    }
+
+    /// The most tokens one non-final prefill_chunk call at `pos` takes: the super-chunk (`super_rows`) when this
+    /// model and the coming tokens can use it, else the chunk.
+    pub fn prefill_cap(&self, pb: &PrefillBufs, pos: usize) -> usize {
+        let Some(sb) = pb.sup.as_ref() else { return pb.tmax };
+        let (p0, p1) = (pos, pos + sb.s);
+        let images = self.images.iter().any(|(s, r)| *s < p1 && s + r.len() / self.m.cfg.dim > p0);
+        // every aux GPU with experts must sum over NVLink (the host-staged return buffers stay chunk-sized)
+        let peer = self.aux.iter().all(|a| a.pre.as_ref().is_none_or(|p| p.peer.is_some()));
+        if self.lp.is_some() || self.hid_pre.is_some() || self.verify_t > 0 || self.skip_experts || images || !peer {
+            return pb.tmax;
+        }
+        sb.s
     }
 
     /// Feed up to 8 tokens in one pass (speculative-decoding verify) and return the logits after each of them.
@@ -921,7 +989,7 @@ impl GpuModel<'_> {
                 Some(a) => Some(&a.rx),
                 None => prefetch.then_some(&rx),
             };
-            self.prefill_layers(pb, tn, p0, last, all_logits, rx)
+            self.prefill_layers(pb, tn, p0, last, all_logits, rx, 0)
         })?;
         let _ = nh;
         self.pos += tn;
@@ -951,8 +1019,333 @@ impl GpuModel<'_> {
         Ok(Some(out))
     }
 
+    /// Prefill more than one chunk at once (`super_rows`), never the prompt's final call: the encoder layers run
+    /// layer by layer over chunk-sized slices for attention, and once over all `tokens` for the routed experts. The
+    /// slices are the chunks prefill_pass would have been given, so attention, caches and the per-row arithmetic are
+    /// those of chunked prefill; the decoder layers do not run (as for any non-final chunk).
+    pub fn super_slices(tmax: usize, tn: usize) -> Vec<(usize, usize)> {
+        (0..tn).step_by(tmax).map(|a| (a, (a + tmax).min(tn))).collect()
+    }
+
+    fn prefill_super(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Option<Vec<f32>>> {
+        if let Some(t) = self.tier {
+            t.note_busy();
+        }
+        self.adapt_flush()?;
+        if pb.stage_off.get() > 0 {
+            self.g.sync()?;
+            pb.stage_off.set(0);
+        }
+        let sb = pb.sup.as_ref().unwrap();
+        let m = self.m;
+        let c = &m.cfg;
+        let (d, hc, w) = (c.dim, c.hc, c.window);
+        let tn = tokens.len();
+        anyhow::ensure!(tn <= sb.s, "super-chunk of {tn} rows past {}", sb.s);
+        let subs = Self::super_slices(pb.tmax, tn);
+        let pos0 = self.pos;
+        self.img_rows.clear();
+        let hist0 = self.engram_hist.len();
+        for &tk in tokens {
+            self.engram_hist.push(c.engram_token_map[tk as usize] as i64);
+        }
+        let g = &self.g;
+        g.bind();
+        let row = hc * d * 4;
+        let posv: Vec<i32> = (0..tn).map(|t| (pos0 + t) as i32).collect();
+        g.htod_sync(sb.pos.ptr, &posv)?;
+        let mut widx = vec![-1i32; tn * w];
+        for &(a, b) in &subs {
+            let p0 = pos0 + a;
+            for t in a..b {
+                let p = pos0 + t;
+                for i in 0..w {
+                    let q = p as i64 - (w as i64 - 1) + i as i64;
+                    if q < 0 {
+                        continue;
+                    }
+                    let q = q as usize;
+                    widx[t * w + i] = if q >= p0 { (w + q - p0) as i32 } else { (q % w) as i32 };
+                }
+            }
+        }
+        g.htod_sync(sb.winidx.ptr, &widx)?;
+        // embeddings: one row per token up, the GPU fills the hc residual streams (a slice at a time through pb.x)
+        let mut ebuf = vec![0f32; pb.tmax * d];
+        for &(a, b) in &subs {
+            for (t, e) in (a..b).zip(ebuf.chunks_mut(d)) {
+                m.embed.dequant(tokens[t] as usize, e);
+            }
+            g.htod_sync(pb.x.ptr, &ebuf[..(b - a) * d])?;
+            g.launch(self.k["hc_expand"], ((d as u32).div_ceil(256), (b - a) as u32, 1), 256, 0, &[Arg::P(pb.x.ptr), Arg::P(sb.h.ptr + (a * row) as u64), Arg::I(d as i32), Arg::I(hc as i32)])?;
+        }
+        let mut pre = vec![0f32; tn * 24];
+        for t in 0..tn {
+            pre[t * 24] = 1.0;
+        }
+        g.htod_sync(sb.mf.ptr, &pre)?;
+        // Engram rows per (layer, slice): those an earlier call gathered ahead (engram_prefetch, one entry per slice
+        // with exactly its history), the rest on a helper thread here in the order the layer loop takes them
+        let n_eng = if m.engram.is_some() { c.engram_layers.len() } else { 0 };
+        let mut ahead: Vec<Option<EngramAhead>> = vec![];
+        for &(_, b) in &subs {
+            let hl = hist0 + b;
+            let i = self.engram_ahead.iter().position(|x| x.hist.len() == hl && x.hist[..] == self.engram_hist[..hl]);
+            ahead.push(i.map(|i| self.engram_ahead.remove(i)));
+        }
+        for a in ahead.iter().flatten() {
+            a.start();
+        }
+        let hl = self.engram_hist.len();
+        let hist_now = &self.engram_hist;
+        self.engram_ahead.retain(|a| a.hist.len() > hl && a.hist[..hl] == hist_now[..]);
+        let later: Vec<_> = self.engram_ahead.iter_mut().filter_map(|a| a.go.take()).collect();
+        let own: Vec<usize> = (0..subs.len()).filter(|&j| ahead[j].is_none()).collect();
+        let hist = self.engram_hist.clone();
+        let subs_ref = &subs;
+        std::thread::scope(|sc| -> Result<()> {
+            let mut txs = vec![];
+            let mut own_rx = vec![];
+            for _ in &own {
+                let (tx, rx) = std::sync::mpsc::channel();
+                txs.push(tx);
+                own_rx.push(rx);
+            }
+            if n_eng > 0 && !own.is_empty() {
+                let (hist, own) = (&hist, &own);
+                sc.spawn(move || {
+                    let mut later = Some(later);
+                    for eidx in 0..n_eng {
+                        for (tx, &j) in txs.iter().zip(own) {
+                            let (a0, b) = subs_ref[j];
+                            if tx.send(engram_gather(m, &hist[..hist0 + b], b - a0, eidx)).is_err() {
+                                return;
+                            }
+                        }
+                        for go in later.take().into_iter().flatten() {
+                            let _ = go.send(());
+                        }
+                    }
+                });
+            } else {
+                for go in later {
+                    let _ = go.send(());
+                }
+            }
+            let mut own_it = own_rx.iter();
+            let rxs: Vec<&std::sync::mpsc::Receiver<Result<EngramRows>>> = ahead.iter().map(|a| match a {
+                Some(a) => &a.rx,
+                None => own_it.next().unwrap(),
+            }).collect();
+            self.super_layers(pb, subs_ref, pos0, &rxs)
+        })?;
+        self.pos = pos0 + tn;
+        self.g.sync()?;
+        Ok(None)
+    }
+
+    /// The encoder layers of a super-chunk: per slice the attention half, the router and the shared expert; then the
+    /// routed experts over every row; then the residual update.
+    fn super_layers(&mut self, pb: &PrefillBufs, subs: &[(usize, usize)], pos0: usize, rxs: &[&std::sync::mpsc::Receiver<Result<EngramRows>>]) -> Result<()> {
+        let m = self.m;
+        let c = &m.cfg;
+        let (d, hc, w, k, inter) = (c.dim, c.hc, c.window, c.top_k, c.inter);
+        let sb = pb.sup.as_ref().unwrap();
+        let tn = subs.last().unwrap().1;
+        let row = hc * d * 4;
+        let mut sel = vec![0i32; tn * k];
+        let mut wts = vec![0f32; tn * k];
+        for vi in 0..self.n_visits() {
+            let (li, pass) = self.visit(vi);
+            if li > c.cand_layer {
+                break;
+            }
+            (self.cur_visit, self.cur_pass, self.cur_lora) = (vi, pass, None);
+            let tq = std::time::Instant::now();
+            for (j, &(a, b)) in subs.iter().enumerate() {
+                let n = b - a;
+                let p0 = pos0 + a;
+                self.g.dtod(pb.h.ptr, sb.h.ptr + (a * row) as u64, n * row)?;
+                self.g.dtod(pb.mix_f.ptr, sb.mf.ptr + (a * 24 * 4) as u64, n * 24 * 4)?;
+                self.g.dtod(pb.pos.ptr, sb.pos.ptr + (a * 4) as u64, n * 4)?;
+                self.g.dtod(pb.winidx.ptr, sb.winidx.ptr + (a * w * 4) as u64, n * w * 4)?;
+                if let Some(eidx) = c.engram_layers.iter().position(|&x| x == li) {
+                    self.prefill_engram(pb, li, eidx, n, p0, Some(rxs[j]))?;
+                }
+                // attention half (prefill_layers' steps with r0 = 0)
+                let l = &self.layers[li];
+                self.hc_mixes_rows(&l.hc_attn, pb.h.ptr, pb.mix_a.ptr, n)?;
+                self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.mix_f.ptr), Arg::I(0), Arg::P(pb.x.ptr), Arg::I(d as i32)])?;
+                self.rms_rows(pb.x.ptr, &l.attn_norm, pb.x.ptr, d, n, true)?;
+                self.loop_swap_ring(li, pass);
+                let r = self.prefill_attention(pb, li, 0, n, n, p0);
+                self.loop_swap_ring(li, pass);
+                if !r? {
+                    self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.a.ptr), Arg::P(pb.mix_a.ptr), Arg::I(d as i32)])?;
+                }
+                // ffn input
+                let l = &self.layers[li];
+                self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.mix_a.ptr), Arg::I(0), Arg::P(pb.x.ptr), Arg::I(d as i32)])?;
+                self.hc_mixes_rows(&l.hc_ffn, pb.h.ptr, pb.mix_f.ptr, n)?;
+                self.rms_rows(pb.x.ptr, &l.ffn_norm, pb.x.ptr, d, n, true)?;
+                self.g.dtod(sb.h.ptr + (a * row) as u64, pb.h.ptr, n * row)?;
+                self.g.dtod(sb.mf.ptr + (a * 24 * 4) as u64, pb.mix_f.ptr, n * 24 * 4)?;
+                // router (prefill_moe's, exact f32)
+                let x = pb.x.ptr;
+                self.g.launch(self.k["to_bf16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.act16.ptr), Arg::I((n * d) as i32)])?;
+                self.g.gemm_bf16(pb.act16.ptr, l.gate_w.buf.ptr, pb.tmp_ptr(), n, d, c.n_experts, c.n_experts)?;
+                self.g.launch(self.k["router_topk"], (n as u32, 1, 1), 32, 0, &[Arg::P(pb.tmp_ptr()), Arg::P(l.gate_bias.ptr), Arg::P(pb.gg.ptr), Arg::P(pb.go.ptr), Arg::I(c.n_experts as i32), Arg::I(k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
+                let s: Vec<i32> = self.g.download(pb.gg.ptr, n * k)?;
+                let wv: Vec<f32> = self.g.download(pb.go.ptr, n * k)?;
+                sel[a * k..b * k].copy_from_slice(&s);
+                wts[a * k..b * k].copy_from_slice(&wv);
+                // the experts read f16 rows (gather_f16 rounds the same way)
+                self.g.launch(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(sb.x16.ptr + (a * d * 2) as u64), Arg::I((n * d) as i32)])?;
+                // shared expert -> the slice's MoE sum (routed experts add to it, as in prefill_moe)
+                self.gemm(pb, &l.sh_gate, x, pb.gg.ptr, n)?;
+                self.gemm(pb, &l.sh_up, x, pb.gu.ptr, n)?;
+                self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                let sd = &l.sh_down;
+                if sd.q6.is_some() {
+                    let ([lo, hi, sc, dd], _, dk) = sd.planes(0);
+                    self.g.launch(self.k[dk], ((sd.cols as u32).div_ceil(256), sd.rows as u32, 1), 256, 0, &[Arg::P(lo), Arg::P(hi), Arg::P(sc), Arg::P(dd), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(sd.cols as i32)])?;
+                } else {
+                    let (sdw, sds, sdid) = sd.ptrs(0);
+                    self.g.launch(dq_kernel(&self.k, sdid, sd.cols), dq_grid(sdid, sd.rows, sd.cols), 256, 0, &[Arg::I(sdid), Arg::P(sdw), Arg::P(sds), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(sd.cols as i32)])?;
+                }
+                anyhow::ensure!(!sd.act_fp8, "prefill with the FP8 checkpoint's shared expert is not wired (use a GGUF export)");
+                self.g.gemm_f16(pb.h16.ptr, pb.w16.ptr, sb.a.ptr + (a * d * 4) as u64, n, inter, d, d)?;
+            }
+            if self.prof.is_some() {
+                self.g.sync()?;
+                *self.prof.as_mut().unwrap().entry("prefill attention+indexer").or_default() += tq.elapsed().as_secs_f64();
+            }
+            let tq = std::time::Instant::now();
+            self.super_experts(pb, li, tn, &sel, &wts)?;
+            if self.prof.is_some() {
+                self.g.sync()?;
+                *self.prof.as_mut().unwrap().entry("prefill moe").or_default() += tq.elapsed().as_secs_f64();
+            }
+            // a = bf16(sum), then the residual update of every row
+            self.g.launch(self.k["round_bf16"], (((tn * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(sb.a.ptr), Arg::I((tn * d) as i32)])?;
+            self.g.launch(self.k["hc_post"], (tn as u32, 1, 1), 256, 0, &[Arg::P(sb.h.ptr), Arg::P(sb.a.ptr), Arg::P(sb.mf.ptr), Arg::I(d as i32)])?;
+        }
+        (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
+        Ok(())
+    }
+
+    /// One layer's routed experts over all `n` super-chunk rows (sb.x16 in, added to sb.a): prefill_moe's split
+    /// between resident and streamed experts without the CPU share; an expert with more rows than the chunk scratch
+    /// runs in chunk-sized pieces.
+    fn super_experts(&self, pb: &PrefillBufs, li: usize, n: usize, sel: &[i32], wts: &[f32]) -> Result<()> {
+        let m = self.m;
+        let c = &m.cfg;
+        let d = c.dim;
+        let sb = pb.sup.as_ref().unwrap();
+        let mut by: Vec<Vec<(i32, f32)>> = vec![vec![]; c.n_experts];
+        for t in 0..n {
+            for j in 0..c.top_k {
+                by[sel[t * c.top_k + j] as usize].push((t as i32, wts[t * c.top_k + j]));
+            }
+        }
+        let ml = &m.layers[li];
+        let mut all_rows: Vec<i32> = Vec::with_capacity(n * c.top_k);
+        let mut all_w: Vec<f32> = Vec::with_capacity(n * c.top_k);
+        let mut spans = vec![];
+        for (e, toks) in by.iter().enumerate() {
+            if !toks.is_empty() {
+                spans.push((e, all_rows.len(), toks.len()));
+                all_rows.extend(toks.iter().map(|x| x.0));
+                all_w.extend(toks.iter().map(|x| x.1));
+            }
+        }
+        self.g.htod_sync(sb.rows.ptr, &all_rows)?;
+        self.g.htod_sync(sb.wrow.ptr, &all_w)?;
+        let streamers: Vec<usize> = (0..self.aux.len()).filter(|&i| self.aux[i].pre.as_ref().is_some_and(|p| !p.estage.is_empty())).collect();
+        let rel = |gbs: f64| ((gbs / self.main_gbs * 4.0).round() / 4.0).max(0.25);
+        let bw: Vec<f64> = std::iter::once(stream_main_weight()).chain(streamers.iter().map(|&i| rel(self.aux[i].pre.as_ref().unwrap().link_gbs))).collect();
+        let mut queued: Vec<f64> = bw.iter().enumerate().map(|(j, b)| if j == 0 { 0.0 } else { (n * d * 6) as f64 / b }).collect();
+        let mut aux_spans: Vec<Vec<(usize, usize, usize)>> = vec![vec![]; self.aux.len()];
+        let mut main_spans = Vec::with_capacity(spans.len());
+        let balance = streamers.len() == 1 && self.aux.len() == 1
+            && self.aux[0].pre.as_ref().and_then(|p| p.peer.as_ref()).is_some_and(|p| p.balance);
+        if balance {
+            queued.fill(0.0);
+            for &(e, _, nt) in &spans {
+                if self.exp0.as_ref().is_some_and(|s| s.has(li, e)) {
+                    queued[0] += peer_work(nt);
+                } else if self.aux[0].exp.has(li, e) {
+                    queued[1] += peer_work(nt);
+                }
+            }
+        }
+        for sp in spans {
+            let e = sp.0;
+            if self.exp0.as_ref().is_some_and(|s| s.has(li, e)) {
+                main_spans.push(sp);
+            } else if let Some(i) = self.aux.iter().position(|a| a.pre.is_some() && a.exp.has(li, e)) {
+                aux_spans[i].push(sp);
+            } else {
+                let ex = &ml.experts[e];
+                let bytes = (ex.gate.bytes().len() + ex.up.bytes().len() + ex.down.bytes().len()) as f64;
+                let work = if balance { peer_work(sp.2) } else { 0.0 };
+                let j = assign_stream(&mut queued, &bw, bytes, work);
+                if j == 0 { main_spans.push(sp) } else { aux_spans[streamers[j - 1]].push(sp) }
+            }
+        }
+        // the expert scratch holds a chunk of rows
+        let cut = |v: Vec<(usize, usize, usize)>| -> Vec<(usize, usize, usize)> {
+            v.into_iter().flat_map(|(e, off, nt)| (0..nt).step_by(pb.tmax).map(move |o| (e, off + o, (nt - o).min(pb.tmax)))).collect()
+        };
+        let main_spans = cut(main_spans);
+        let aux_spans: Vec<_> = aux_spans.into_iter().map(cut).collect();
+        let use_aux = aux_spans.iter().any(|v| !v.is_empty());
+        if use_aux {
+            for (a, sp) in self.aux.iter().zip(&aux_spans) {
+                if !sp.is_empty() {
+                    self.g.peer_copy(&a.g, true, a.pre.as_ref().unwrap().x16.ptr, sb.x16.ptr, n * d * 2)?;
+                }
+            }
+            self.g.record(pb.ev_x, false)?;
+        }
+        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, true)? } else { vec![] };
+        let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_h", x: sb.x16.ptr, rows: sb.rows.ptr, wrow: sb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: sb.a.ptr, store: self.exp0.as_ref(), estage: &pb.estage, ev_ready: &pb.ev_ready, ev_free: &pb.ev_free, nstaged: 0 };
+        main.start()?;
+        qs.insert(0, (usize::MAX, main, main_spans));
+        let mut next = vec![0usize; qs.len()];
+        while let Some(j) = (0..qs.len()).filter(|&j| next[j] < qs[j].2.len()).min_by(|&a, &b| (next[a] as f64 / qs[a].2.len() as f64).total_cmp(&(next[b] as f64 / qs[b].2.len() as f64))) {
+            let (e, off, nt) = qs[j].2[next[j]];
+            next[j] += 1;
+            self.queue_expert(&mut qs[j].1, li, e, off, nt)?;
+        }
+        for (i, q, _) in qs.iter().skip(1) {
+            q.g.record(self.aux[*i].pre.as_ref().unwrap().peer.as_ref().unwrap().sum_ready, false)?;
+        }
+        drop(qs);
+        self.g.bind();
+        for (a, sp) in self.aux.iter().zip(&aux_spans) {
+            if sp.is_empty() {
+                continue;
+            }
+            let gp = a.pre.as_ref().unwrap();
+            let ev = gp.peer.as_ref().unwrap();
+            self.g.wait(ev.sum_ready, false)?;
+            // back through the chunk-sized go buffer, a chunk of rows at a time
+            for r0 in (0..n).step_by(pb.tmax) {
+                let rn = (n - r0).min(pb.tmax);
+                self.g.peer_copy(&a.g, false, pb.go.ptr, gp.out.ptr + (r0 * d * 4) as u64, rn * d * 4)?;
+                self.g.launch(self.k["add_inplace"], (((rn * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(sb.a.ptr + (r0 * d * 4) as u64), Arg::P(pb.go.ptr), Arg::I((rn * d) as i32)])?;
+            }
+            self.g.record(ev.sum_read, false)?;
+            a.g.bind();
+            a.g.wait(ev.sum_read, false)?;
+            self.g.bind();
+        }
+        Ok(())
+    }
+
     /// The layers of one prefill chunk; `rx` delivers the prefetched Engram rows (`engram_gather`) in layer order.
-    fn prefill_layers(&mut self, pb: &PrefillBufs, tn: usize, p0: usize, last: bool, all_logits: bool, rx: Option<&std::sync::mpsc::Receiver<Result<EngramRows>>>) -> Result<()> {
+    fn prefill_layers(&mut self, pb: &PrefillBufs, tn: usize, p0: usize, last: bool, all_logits: bool, rx: Option<&std::sync::mpsc::Receiver<Result<EngramRows>>>, vi_start: usize) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (d, hc, w) = (c.dim, c.hc, c.window);
@@ -961,7 +1354,7 @@ impl GpuModel<'_> {
         // loop adapter the core layers are visited once per pass)
         let nv = self.n_visits();
         let rows_at = |vi: usize, li: usize| if li <= c.cand_layer || all_logits { tn } else { tn.min((nv - vi) * w) };
-        for vi in 0..nv {
+        for vi in vi_start..nv {
             let (li, pass) = self.visit(vi);
             let enc = li <= c.cand_layer; // layers 0..=20 see every token
             if !enc && !last {
@@ -1075,8 +1468,9 @@ impl GpuModel<'_> {
         };
         anyhow::ensure!(r.eidx == eidx, "engram rows for layer index {} arrived for {eidx}", r.eidx);
         let ebuf = r.rows;
-        if std::env::var_os("DSX_PROF").is_some() {
-            eprintln!("engram L{li}: {} rows, {} distinct, hash {:.0} ms, gather {:.0} ms, waited {:.0} ms", r.n, r.distinct, r.hash_s * 1e3, r.gather_s * 1e3, t_w.elapsed().as_secs_f64() * 1e3);
+        if std::env::var_os("DSX_PROF").is_some() || std::env::var_os("DSX_ENGRAM_LOG").is_some() {
+            let idle = t_w.saturating_duration_since(r.done).as_secs_f64();
+            eprintln!("engram L{li} p0 {p0} tn {tn}: {} rows, {} distinct, hash {:.0} ms, gather {:.0} ms, waited {:.0} ms, ready {:.0} ms early", r.n, r.distinct, r.hash_s * 1e3, r.gather_s * 1e3, t_w.elapsed().as_secs_f64() * 1e3, idle * 1e3);
         }
         let _ = p0;
         // Tiny GEMVs read their f32 source directly; unlike GEMM they do not pack it
@@ -1748,32 +2142,50 @@ impl GpuModel<'static> {
     /// rows ready instead of waiting on the table's disk reads. The rows are those prefill_pass would gather itself;
     /// they are used only when the history matches exactly. DSX_ENGRAM_AHEAD=0: off.
     pub fn engram_prefetch(&mut self, cur: &[u32], next: &[u32]) {
+        self.engram_prefetch_slices(cur, next, &[(0, next.len())]);
+    }
+
+    /// engram_prefetch for a call of several chunk-sized slices of `next` (a super-chunk): one request per slice
+    /// (what prefill_super looks for), read by one thread in the order the layer loop takes them (every slice's first
+    /// Engram layer, then the next layer's), so the first slice's rows are not slowed by the later ones' reads.
+    pub fn engram_prefetch_slices(&mut self, cur: &[u32], next: &[u32], slices: &[(usize, usize)]) {
         let m = self.m;
         let c = &m.cfg;
         let on = std::env::var("DSX_ENGRAM_AHEAD").map_or(true, |v| v != "0") && std::env::var("DSX_ENGRAM_PREFETCH").map_or(true, |v| v != "0");
         // image positions enter the history as -1 (prefill_pass); keep this to text-only sessions
-        if !on || m.engram.is_none() || c.engram_layers.is_empty() || next.is_empty() || !self.images.is_empty() || self.verify_t > 0 {
+        if !on || m.engram.is_none() || c.engram_layers.is_empty() || next.is_empty() || slices.is_empty() || !self.images.is_empty() || self.verify_t > 0 {
             return;
         }
         let mut hist = self.engram_hist.clone();
         hist.extend(cur.iter().chain(next).map(|&t| c.engram_token_map[t as usize] as i64));
-        if self.engram_ahead.iter().any(|a| a.hist == hist) {
+        let base = hist.len() - next.len();
+        if self.engram_ahead.iter().any(|a| a.hist.len() == base + slices[0].1 && a.hist[..] == hist[..base + slices[0].1]) {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (h, tn, layers) = (hist.clone(), next.len(), c.engram_layers.len());
+        let mut txs = vec![];
+        let mut go = Some(go);
+        for &(_, b) in slices {
+            let (tx, rx) = std::sync::mpsc::channel();
+            txs.push(tx);
+            self.engram_ahead.push(EngramAhead { hist: hist[..base + b].to_vec(), tn: 0, rx, go: go.take() });
+        }
+        for (e, &(a, b)) in self.engram_ahead.iter_mut().rev().take(slices.len()).rev().zip(slices) {
+            e.tn = b - a;
+        }
+        let (layers, sl) = (c.engram_layers.len(), slices.to_vec());
         std::thread::spawn(move || {
             if wait.recv().is_err() {
                 return;
             }
             for eidx in 0..layers {
-                if tx.send(engram_gather(m, &h, tn, eidx)).is_err() {
-                    break;
+                for (tx, &(a, b)) in txs.iter().zip(&sl) {
+                    if tx.send(engram_gather(m, &hist[..base + b], b - a, eidx)).is_err() {
+                        return;
+                    }
                 }
             }
         });
-        self.engram_ahead.push(EngramAhead { hist, tn, rx, go: Some(go) });
     }
 }
 
@@ -1785,6 +2197,7 @@ pub(crate) struct EngramRows {
     distinct: usize,
     hash_s: f64,
     gather_s: f64,
+    done: std::time::Instant,
 }
 
 /// Hash the chunk's n-grams, read the distinct rows on 32 plain threads (deep NVMe queue; rayon's pool shares cores
@@ -1830,7 +2243,7 @@ pub(crate) fn engram_gather(m: &Model, hist: &[i64], tn: usize, eidx: usize) -> 
         o.copy_from_slice(&ubuf[u * hd..(u + 1) * hd]);
     }
     let gather_s = t_h.elapsed().as_secs_f64() - hash_s;
-    Ok(EngramRows { eidx, rows, n: ids.len(), distinct: uniq.len(), hash_s, gather_s })
+    Ok(EngramRows { eidx, rows, n: ids.len(), distinct: uniq.len(), hash_s, gather_s, done: std::time::Instant::now() })
 }
 
 /// The last handoff survives verify, so we can observe the auxiliary sum
