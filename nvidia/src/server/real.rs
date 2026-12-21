@@ -600,6 +600,14 @@ fn prefill_with_anchors(
             e = tokens.len().saturating_sub(cone).max(s0 + 1);
         }
         let last = e == tokens.len();
+        if !last {
+            // the chunk after this one, cut the same way: its Engram rows are read while this chunk runs
+            let mut e2 = (e + pb.tmax).min(tokens.len());
+            if e2 < tokens.len() && tokens.len() - e2 < cone {
+                e2 = tokens.len().saturating_sub(cone).max(e + 1);
+            }
+            gm.engram_prefetch(&tokens[s0..e], &tokens[e..e2]);
+        }
         match gm.prefill_chunk(&pb, &tokens[s0..e], last) {
             Ok(v) => {
                 if let Some(v) = v {

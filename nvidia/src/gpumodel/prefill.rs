@@ -858,19 +858,18 @@ impl GpuModel<'_> {
             // image positions take no part in an n-gram (model.py: DEAD)
             self.engram_hist.push(if in_img(t) { -1 } else { c.engram_token_map[tk as usize] as i64 });
         }
-        let mut hbuf = vec![0f32; tn * hc * d];
-        let mut e = vec![0f32; d];
-        for (t, &tk) in tokens.iter().enumerate() {
+        // one embedding row per token goes up; the GPU copies it into the hc residual streams (a quarter of the
+        // bytes to fill and send, and no host-side [tn][hc][dim] buffer)
+        let mut ebuf = vec![0f32; tn * d];
+        for (t, (&tk, e)) in tokens.iter().zip(ebuf.chunks_mut(d)).enumerate() {
             let p = p0 + t;
             match self.images.iter().find(|(s, r)| p >= *s && p < s + r.len() / d) {
                 Some((s, r)) => e.copy_from_slice(&r[(p - s) * d..(p - s + 1) * d]),
-                None => m.embed.dequant(tk as usize, &mut e),
-            }
-            for k in 0..hc {
-                hbuf[(t * hc + k) * d..(t * hc + k + 1) * d].copy_from_slice(&e);
+                None => m.embed.dequant(tk as usize, e),
             }
         }
-        g.htod_sync(pb.h.ptr, &hbuf)?;
+        g.htod_sync(pb.x.ptr, &ebuf)?;
+        g.launch(self.k["hc_expand"], ((d as u32).div_ceil(256), tn as u32, 1), 256, 0, &[Arg::P(pb.x.ptr), Arg::P(pb.h.ptr), Arg::I(d as i32), Arg::I(hc as i32)])?;
         let mut pre = vec![0f32; tn * 24];
         for t in 0..tn {
             pre[t * 24] = 1.0;
@@ -879,20 +878,50 @@ impl GpuModel<'_> {
         // Engram rows depend only on the tokens: gather every Engram layer's rows for the chunk on a helper thread
         // now (layer 1's first), while the GPUs run the layers before them (DSX_ENGRAM_PREFETCH=0: inline, per layer)
         let prefetch = m.engram.is_some() && !c.engram_layers.is_empty() && std::env::var("DSX_ENGRAM_PREFETCH").map_or(true, |v| v != "0");
-        let hist = if prefetch { self.engram_hist.clone() } else { vec![] };
+        // rows an earlier call gathered ahead for exactly this history (engram_prefetch); requests for later chunks
+        // wait until this chunk's own rows are read, so they never compete with the reads the GPUs are waiting for
+        let hist_now = &self.engram_hist;
+        self.engram_ahead.retain(|a| a.hist.len() >= hist_now.len() && a.hist[..hist_now.len()] == hist_now[..]);
+        let ahead = match self.engram_ahead.iter().position(|a| a.tn == tn && a.hist.len() == hist_now.len()) {
+            Some(i) if prefetch => Some(self.engram_ahead.remove(i)),
+            _ => None,
+        };
+        if let Some(a) = &ahead {
+            a.start();
+        }
+        let later: Vec<_> = self.engram_ahead.iter_mut().filter_map(|a| a.go.take()).collect();
+        let hist = if prefetch && ahead.is_none() { self.engram_hist.clone() } else { vec![] };
         std::thread::scope(|sc| -> Result<()> {
             let (tx, rx) = std::sync::mpsc::channel();
-            if prefetch {
+            if prefetch && ahead.is_none() {
                 let hist = &hist;
                 sc.spawn(move || {
+                    let mut later = Some(later);
                     for eidx in 0..c.engram_layers.len() {
-                        if tx.send(engram_gather(m, hist, tn, eidx)).is_err() {
+                        let rows = engram_gather(m, hist, tn, eidx);
+                        // the first Engram layer is the one the GPUs wait for; the next chunk's reads start beside
+                        // the later layers' (random reads scale with the number in flight)
+                        for go in later.take().into_iter().flatten() {
+                            let _ = go.send(());
+                        }
+                        if tx.send(rows).is_err() {
                             break;
                         }
                     }
+                    for go in later.into_iter().flatten() {
+                        let _ = go.send(());
+                    }
                 });
+            } else {
+                for go in later {
+                    let _ = go.send(());
+                }
             }
-            self.prefill_layers(pb, tn, p0, last, all_logits, prefetch.then_some(&rx))
+            let rx = match &ahead {
+                Some(a) => Some(&a.rx),
+                None => prefetch.then_some(&rx),
+            };
+            self.prefill_layers(pb, tn, p0, last, all_logits, rx)
         })?;
         let _ = nh;
         self.pos += tn;
@@ -1696,6 +1725,58 @@ impl GpuModel<'_> {
     }
 }
 
+/// Engram rows of one coming prefill chunk (`hist` ends with it, `tn` tokens), gathered on a helper thread once `go`
+/// is sent (or dropped: then the thread exits unread).
+pub(crate) struct EngramAhead {
+    hist: Vec<i64>,
+    tn: usize,
+    rx: std::sync::mpsc::Receiver<Result<EngramRows>>,
+    go: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl EngramAhead {
+    fn start(&self) {
+        if let Some(go) = &self.go {
+            let _ = go.send(());
+        }
+    }
+}
+
+impl GpuModel<'static> {
+    /// Before prefilling `cur` (at self.pos): queue the Engram rows of the chunk after it, `next`. Its gather starts
+    /// once `cur`'s own rows are read and runs while `cur`'s layers compute, so `next`'s first Engram layer finds its
+    /// rows ready instead of waiting on the table's disk reads. The rows are those prefill_pass would gather itself;
+    /// they are used only when the history matches exactly. DSX_ENGRAM_AHEAD=0: off.
+    pub fn engram_prefetch(&mut self, cur: &[u32], next: &[u32]) {
+        let m = self.m;
+        let c = &m.cfg;
+        let on = std::env::var("DSX_ENGRAM_AHEAD").map_or(true, |v| v != "0") && std::env::var("DSX_ENGRAM_PREFETCH").map_or(true, |v| v != "0");
+        // image positions enter the history as -1 (prefill_pass); keep this to text-only sessions
+        if !on || m.engram.is_none() || c.engram_layers.is_empty() || next.is_empty() || !self.images.is_empty() || self.verify_t > 0 {
+            return;
+        }
+        let mut hist = self.engram_hist.clone();
+        hist.extend(cur.iter().chain(next).map(|&t| c.engram_token_map[t as usize] as i64));
+        if self.engram_ahead.iter().any(|a| a.hist == hist) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (h, tn, layers) = (hist.clone(), next.len(), c.engram_layers.len());
+        std::thread::spawn(move || {
+            if wait.recv().is_err() {
+                return;
+            }
+            for eidx in 0..layers {
+                if tx.send(engram_gather(m, &h, tn, eidx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.engram_ahead.push(EngramAhead { hist, tn, rx, go: Some(go) });
+    }
+}
+
 /// One Engram layer's rows for the last `tn` tokens of `hist`, in per-token order ([tn][(ngram-1)*heads][dim]).
 pub(crate) struct EngramRows {
     eidx: usize,
@@ -1708,6 +1789,11 @@ pub(crate) struct EngramRows {
 
 /// Hash the chunk's n-grams, read the distinct rows on 32 plain threads (deep NVMe queue; rayon's pool shares cores
 /// with the spinning CPU-expert workers), then expand them back to per-token order.
+fn engram_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DSX_ENGRAM_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(256))
+}
+
 pub(crate) fn engram_gather(m: &Model, hist: &[i64], tn: usize, eidx: usize) -> Result<EngramRows> {
     let c = &m.cfg;
     let tabs = m.engram.as_ref().ok_or_else(|| anyhow::anyhow!("engram tables not loaded"))?;
@@ -1723,7 +1809,10 @@ pub(crate) fn engram_gather(m: &Model, hist: &[i64], tn: usize, eidx: usize) -> 
     uniq.sort_unstable();
     uniq.dedup();
     let mut ubuf = vec![0f32; uniq.len() * hd];
-    let nthreads = 32;
+    // each cold row is a blocking page fault on the mapped table: random reads scale with the number in flight
+    // (VM disk, 4 KiB reads: 32 threads ~3.7K/s, 128 ~11K/s, 256 ~15K/s), so many short-lived threads, a few
+    // rows each. DSX_ENGRAM_THREADS overrides (the earlier fixed count was 32).
+    let nthreads = engram_threads().min(uniq.len().div_ceil(8)).max(1);
     let per_thread = uniq.len().div_ceil(nthreads).max(1);
     std::thread::scope(|sc| {
         for (chunk, idc) in ubuf.chunks_mut(per_thread * hd).zip(uniq.chunks(per_thread)) {

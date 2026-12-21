@@ -163,6 +163,8 @@ pub struct GpuModel<'m> {
     pub hid_pre_span: (usize, usize),
     candidates: Vec<bool>,
     engram_hist: Vec<i64>,
+    /// Engram rows of coming prefill chunks, gathered on helper threads while earlier chunks run (engram_prefetch)
+    engram_ahead: Vec<prefill::EngramAhead>,
     /// routed experts on the CPU pool (GSQ block types); None = reference matvec (FP4 checkpoint)
     cpu_moe: Option<crate::cpu::moe::CpuMoe>,
     /// seconds spent in CPU experts / everything else, for profiling
@@ -416,7 +418,7 @@ pub const KERNELS: &[&str] = &[
     "gemv_q8g_bf_oa", "gemv_q8r1_ob",
     "indexer_compact", "indexer_compact_vec", "indexer_score_vec",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "indexer_score_bf16", "indexer_score_bf16_parallel", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "hc_post", "hc_expand", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "indexer_score_bf16", "indexer_score_bf16_parallel", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
@@ -730,6 +732,7 @@ impl<'m> GpuModel<'m> {
             hid_pre_span: (0, 0),
             candidates: vec![],
             engram_hist: vec![],
+            engram_ahead: vec![],
             cpu_moe: if matches!(m.src, crate::model::Source::Gguf(_)) {
                 let topo = crate::cpu::pool::topology(); // first use: before this thread pins itself
                 crate::cpu::pool::pin_to(topo.main); // the caller spins too; keep it off the workers' cores

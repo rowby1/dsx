@@ -327,6 +327,14 @@ extern "C" __global__ void hc_pre(const float *h, const float *mixes, int moff, 
 }
 
 // h[t][k] = bf16(post[k] x[t] + sum_j comb[j][k] res[t][j]); in place on h (h holds res). grid T, block 256
+// prefill: every hyper-connection copy of a row starts as its embedding. e [n][d] -> h [n][hc][d]; grid (ceil(d/256), n)
+extern "C" __global__ void hc_expand(const float *e, float *h, int d, int hc) {
+  int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= d) return;
+  float v = e[(size_t)t * d + i];
+  for (int k = 0; k < hc; k++) h[((size_t)t * hc + k) * d + i] = v;
+}
+
 extern "C" __global__ void hc_post(float *h, const float *x, const float *mixes, int d) {
   int t = blockIdx.x;
   const float *m = mixes + t * 24;
