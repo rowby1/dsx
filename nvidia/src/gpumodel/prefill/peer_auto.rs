@@ -116,6 +116,7 @@ pub(super) fn setup(main: &Gpu, aux: &Gpu, link: PeerLink, can_balance: bool, ca
             Ok(IndexPeer {
                 topk: crate::topk::TopK::new(aux)?,
                 score: aux.kernel("indexer_score")?,
+                score_bf16: aux.kernel("prefill_indexer_score_bf16").ok(),
                 inputs_ready: main.event()?,
                 index_ready: aux.event()?,
             })

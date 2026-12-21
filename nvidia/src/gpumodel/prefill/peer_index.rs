@@ -30,6 +30,8 @@ pub(super) struct IndexTile {
     pub k: usize,
     pub bs: usize,
     pub candidates: usize,
+    /// score with prefill_indexer_score_bf16 (its launch shape and six arguments)
+    pub bf16: bool,
 }
 
 impl IndexTile {
@@ -41,6 +43,12 @@ impl IndexTile {
     }
 
     fn score(&self, g: &Gpu, kernel: Kernel, rows: usize) -> Result<()> {
+        if self.bf16 {
+            return g.launch(kernel, ((self.n_max as u32).div_ceil(64), rows as u32, 1), 128, 0, &[
+                Arg::P(self.q), Arg::P(self.keys), Arg::P(self.weights), Arg::P(self.scores),
+                Arg::P(self.ns), Arg::I(self.n_max as i32),
+            ]);
+        }
         g.launch(kernel, ((self.n_max as u32).div_ceil(8), rows as u32, 1), 256, 0, &[
             Arg::P(self.q), Arg::P(self.keys), Arg::P(self.weights), Arg::P(self.scores),
             Arg::P(self.ns), Arg::I(self.n_max as i32), Arg::I(self.nhh as i32), Arg::I(self.id as i32),
@@ -59,7 +67,8 @@ impl IndexTile {
                          worker: Option<&IndexWorker<'_>>, copied: &mut usize) -> Result<()> {
         let need = self.scratch(self.rows);
         anyhow::ensure!(need <= scratch.bytes, "top-k scratch: {need} bytes needed, {} allocated", scratch.bytes);
-        let split = worker.and_then(|w| {
+        // a peer without the BF16 kernel keeps the whole tile on the main GPU
+        let split = worker.filter(|w| !self.bf16 || w.ev.score_bf16.is_some()).and_then(|w| {
             let rows = index_partition(self.rows, self.n_max, [
                 w.keys.bytes, w.scores.bytes, w.q.bytes, w.weights.bytes, w.ns.bytes,
             ])?;
@@ -94,7 +103,7 @@ impl IndexTile {
             ns: w.ns.ptr, out: w.selected.ptr, keep: self.keep.map(|_| w.weights.ptr),
             rows: remote, ..*self
         };
-        other.score(g, w.ev.score, remote)?;
+        other.score(g, if self.bf16 { w.ev.score_bf16.unwrap() } else { w.ev.score }, remote)?;
         let select = index_selection_fits(remote, self.k, self.keep.map_or(0, |_| self.nbmax),
                                            self.scratch(remote), [w.q.bytes, w.selected.bytes, w.weights.bytes]);
         if select {
@@ -139,7 +148,7 @@ fn peer_index_matches_single_gpu() -> Result<()> {
     let scratch = main.alloc(1 << 20)?;
     aux.bind();
     let ev = IndexPeer {
-        score: aux.kernel("indexer_score")?, topk: TopK::new(&aux)?,
+        score: aux.kernel("indexer_score")?, score_bf16: aux.kernel("prefill_indexer_score_bf16").ok(), topk: TopK::new(&aux)?,
         inputs_ready: main.event()?, index_ready: aux.event()?,
     };
     let worker = IndexWorker {
@@ -156,6 +165,7 @@ fn peer_index_matches_single_gpu() -> Result<()> {
             q: q.ptr, weights: weights.ptr, keys: keys.ptr, scores: scores.ptr, ns: ns.ptr,
             out: out.ptr, keep: Some(keep.ptr), mask: 0, rows, n_max,
             nhh: 32, id: 128, nbmax: 1032, k: 512, bs: 8, candidates: 256,
+            bf16: false,
         };
         tile.select(&main, kernel, &topk, &scratch, None, &mut 0)?;
         let picks = main.download::<i32>(out.ptr, rows * tile.k)?;

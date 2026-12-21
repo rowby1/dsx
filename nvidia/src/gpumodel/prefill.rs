@@ -192,6 +192,8 @@ use peer_index::{IndexTile, IndexWorker};
 struct IndexPeer {
     topk: crate::topk::TopK,
     score: Kernel,
+    /// prefill_indexer_score_bf16 when the main GPU scores in BF16
+    score_bf16: Option<Kernel>,
     inputs_ready: crate::gpu::Event,
     index_ready: crate::gpu::Event,
 }
@@ -1286,11 +1288,6 @@ impl GpuModel<'_> {
                 continue;
             }
             self.up(pb, pb.ns.ptr, &ns)?;
-            let args = [
-                Arg::P(pb.iq.ptr + (s0 * nhh * id * 4) as u64), Arg::P(kc),
-                Arg::P(pb.iw.ptr + (s0 * nhh * 4) as u64), Arg::P(pb.score.ptr),
-                Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32),
-            ];
             let out = pb.compidx.ptr + ((r0 + s0) * c.idx_topk * 4) as u64;
             // The layer-20 masks are in keep_tail. Reuse keep for IDs and score for
             // (key, original index) pairs only when both allocations are large enough.
@@ -1309,17 +1306,12 @@ impl GpuModel<'_> {
                 self.topk.prefill_packed(&self.g, rows, pb.score.ptr, out)?;
                 continue;
             }
-            if let Some(kernel) = pb.bf16_score.filter(|_| (li <= c.cand_layer || pb.full_bf16) && kc % 32 == 0) {
-                self.g.launch(kernel, ((n_max as u32).div_ceil(64), rows as u32, 1), 128, 0, &args[..6])?;
+            // BF16 scoring (#40) or the standard kernel; a peer split (#48) scores its rows with the same kind
+            let bf16 = pb.bf16_score.filter(|_| (li <= c.cand_layer || pb.full_bf16) && kc % 32 == 0);
+            if bf16.is_some() {
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| eprintln!("prefill indexer: BF16/FP32 GPU{} SM{} layer={li}", self.g.ordinal, self.g.arch));
-            } else {
-                self.g.launch(self.k["indexer_score"], ((n_max as u32).div_ceil(8), rows as u32, 1), 256, 0, &args)?;
             }
-            let rr = crate::topk::Rows { scores: pb.score.ptr, lds: n_max, rows, ns: pb.ns.ptr, n_max };
-            // the top-k scratch is shared with decode: never let a pass write past it
-            let need = crate::topk::TopK::topk_scratch(n_max, c.idx_topk, rows).max(if li == c.cand_layer { crate::topk::TopK::blocks_scratch(n_max, c.cand_block, c.cand_blocks, rows) } else { 0 });
-            anyhow::ensure!(need <= self.topk_scratch.bytes, "top-k scratch: {need} bytes needed for {rows} rows of {n_max}, {} allocated", self.topk_scratch.bytes);
             let tile = IndexTile {
                 q: pb.iq.ptr + (s0 * nhh * id * 4) as u64,
                 weights: pb.iw.ptr + (s0 * nhh * 4) as u64,
@@ -1328,8 +1320,9 @@ impl GpuModel<'_> {
                 keep: if li == c.cand_layer { Some(pb.keep.ptr) } else { None },
                 mask: if li > c.cand_layer { pb.keep_tail.ptr + ((r0 + s0 - keep0) * nbmax) as u64 } else { 0 },
                 rows, n_max, nhh, id, nbmax, k: c.idx_topk, bs: c.cand_block, candidates: c.cand_blocks,
+                bf16: bf16.is_some(),
             };
-            tile.select(&self.g, self.k["indexer_score"], &self.topk, &self.topk_scratch, helper.as_ref(), &mut copied_keys)?;
+            tile.select(&self.g, bf16.unwrap_or(self.k["indexer_score"]), &self.topk, &self.topk_scratch, helper.as_ref(), &mut copied_keys)?;
             if li == c.cand_layer {
                 // keep the candidate masks of the decoder tail's queries for layers 24..36
                 for t in 0..rows {
